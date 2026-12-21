@@ -34,6 +34,7 @@ TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()       # an
 TRACE_ANILIST_ID = int(os.environ.get("TRACE_ANILIST_ID", "1735"))          # Naruto Shippuden (anilist)
 MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # isse chhote video episode nahi maane jate
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
+MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
 
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
@@ -267,6 +268,25 @@ def grab_frame(path, out, dur):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(min(30, dur / 3 if dur else 5)), "-i", path,
                     "-frames:v", "1", out], capture_output=True)
     return os.path.exists(out)
+
+
+def make_placeholder(out, title, key):
+    """Koi thumb na ho aur frame bhi na nikle (corrupt/odd video) tab bhi post COMPULSORY banta hai —
+    iske liye local banner generate karta hai, bina kisi network/API ke."""
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 720), (16, 16, 22))
+    d = ImageDraw.Draw(im)
+    for y in range(720):   # halka gradient, taaki flat-black na dikhe
+        d.line([(0, y), (1280, y)], fill=(16 + y // 24, 16, 22 + y // 18))
+    try:
+        f1 = ImageFont.truetype("DejaVuSans-Bold.ttf", 72)
+        f2 = ImageFont.truetype("DejaVuSans-Bold.ttf", 46)
+    except Exception:
+        f1 = f2 = ImageFont.load_default()
+    d.text((70, 260), (title or DEFAULT_TITLE).upper()[:28], font=f1, fill=(255, 90, 90))
+    d.text((70, 370), "Episode %s" % key, font=f2, fill=(235, 235, 235))
+    im.save(out, "JPEG", quality=92)
+    return out
 
 
 def grab_frame_at(path, out, sec):
@@ -527,7 +547,8 @@ async def process(bot, user, msg):
             os.replace(path, final)
         name = base + ext
 
-        # ── thumbnail: database se, nahi to video ka frame ──
+        # ── thumbnail: database (storage channel) se, nahi to video ka frame, nahi to local banner ──
+        # teen tier hai taaki pehli verified quality par post COMPULSORY bane — kabhi raise/skip nahi hota
         thumb_jpg = os.path.join(work, "thumb.jpg")
         use_thumb = False
         if entry.get("thumb"):
@@ -539,20 +560,22 @@ async def process(bot, user, msg):
             except Exception as e:
                 print("[UPLOADER] db thumb failed:", repr(e))
         frame_jpg = None
+        placeholder = False
         if not use_thumb:
             frame_jpg = os.path.join(work, "frame.jpg")
             if await asyncio.to_thread(grab_frame, final, frame_jpg, p["dur"]):
                 await asyncio.to_thread(_make_thumb, frame_jpg, thumb_jpg)
             else:
-                frame_jpg = None
-            await notify(bot, "⚠️ Episode %s ka thumbnail database me nahi hai, video ka frame laga raha hoon. "
-                              "/addautothumb se thumb daloge to post ki photo apne aap badal jayegi." % key)
+                frame_jpg = os.path.join(work, "placeholder.jpg")
+                await asyncio.to_thread(make_placeholder, frame_jpg, entry.get("title"), key)
+                placeholder = True
+            await notify(bot, "⚠️ Episode %s ka thumbnail database me nahi hai, %s laga raha hoon. "
+                              "/addautothumb se thumb daloge to post ki photo apne aap badal jayegi."
+                              % (key, "banner (placeholder)" if placeholder else "video ka frame"))
 
-        # ── output post: pehli quality par naya post banta hai (progress ke saath) ──
+        # ── output post: pehli verified quality par naya post COMPULSORY banta hai (progress ke saath) ──
         if not entry.get("post"):
-            photo = entry["thumb"] if use_thumb else frame_jpg
-            if photo is None:
-                raise RuntimeError("post ke liye photo nahi mili")
+            photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
                                         caption=post_text(entry, key, status_line(quality, 50, tr.start)),
                                         reply_markup=post_markup(entry))
@@ -605,7 +628,8 @@ async def start_userbot(bot):
         print("[UPLOADER] SESSION_STRING nahi hai -> auto uploader band.")
         return
     try:
-        user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING, in_memory=True)
+        user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING,
+                      in_memory=True, max_concurrent_transmissions=MAX_PAR)   # download fast — parallel parts
         await user.start()
         async for _ in user.get_dialogs():   # peers cache me aa jayein
             pass
@@ -744,10 +768,15 @@ async def thumb_name(c, m):
     info = parse_info(m.text)
     if info["abs"] is None:
         return await m.reply("⚠️ Naam me 'Episode <number>' hona chahiye.\nExample: Naruto Shippuden Season 19 Episode 395(02) [{Quality}] [@SenpaiAnimess]")
-    key = set_entry(info, tpl=fix_tpl(m.text.strip()), thumb=r.photo.file_id)
+    # photo ko storage/database channel pe backup kar ke uska file_id use karo — original chat/message
+    # delete ho jaye to bhi thumbnail zinda rahe aur post photo isi se refresh/reuse hoti rahe
+    sent = await safe(c.send_photo, db.sid, r.photo.file_id)
+    if not sent:
+        return await m.reply("❌ Thumbnail database/storage channel pe save nahi ho paya, dobara try karo.")
+    key = set_entry(info, tpl=fix_tpl(m.text.strip()), thumb=sent.photo.file_id)
     BUSY.pop(m.chat.id, None)
     await db.save(c)
-    await m.reply("✅ Episode %s ka thumbnail + naam database me save ho gaya." % key)
+    await m.reply("✅ Episode %s ka thumbnail (database channel pe stored) + naam save ho gaya." % key)
     await refresh_post_photo(c, key)
 
 
