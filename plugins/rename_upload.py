@@ -7,7 +7,7 @@ import time
 from pyrogram import Client, filters
 from pyrogram.types import Message
 
-from helpers import is_admin, BATCH, CHANNELS
+from helpers import is_admin, BATCH, CHANNELS, BUSY
 
 THUMB_DIR = os.path.abspath("thumbs")      # per-admin thumbnail: thumbs/<user_id>.jpg
 DOWNLOAD_DIR = os.path.abspath("downloads")
@@ -76,6 +76,8 @@ def _busy(client, m):
     """True if admin is inside /batch, /addchannel or a listen() prompt."""
     cid = m.chat.id
     if cid in BATCH or cid in CHANNELS:
+        return True
+    if BUSY.get(cid, 0) > time.time():
         return True
     return cid in (getattr(client, "listening", None) or {})
 
