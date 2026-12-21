@@ -12,6 +12,8 @@ from autodetect import poll
 from helpers import set_menu
 from scheduler import delete_loop
 
+MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))   # upload/download parallel connections (speed)
+
 
 async def load_storage(app):
     """Private channel ID par fresh session ka peer-cache khali hota hai.
@@ -42,7 +44,8 @@ async def main():
         print("❌ Variables missing! Fill API_ID, API_HASH, BOT_TOKEN, ADMIN_ID, STORAGE_CHANNEL_INPUT")
         return
     app = Client("filestore", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
-                 plugins=dict(root="plugins"), in_memory=True)
+                 plugins=dict(root="plugins"), in_memory=True,
+                 max_concurrent_transmissions=MAX_PAR)   # upload fast — parallel parts (bot.send_video etc.)
     await app.start()
     print("✅ Bot started as @%s" % app.me.username)
     if not await load_storage(app):
