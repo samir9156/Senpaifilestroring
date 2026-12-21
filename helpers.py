@@ -19,6 +19,7 @@ def new_token():
 
 BATCH = {}      # admin chat_id -> batch session
 CHANNELS = {}   # admin chat_id -> add/delete channel session
+BUSY = {}       # admin chat_id -> expiry time (/addautothumb session; rename_upload photo handler ignores meanwhile)
 
 async def clean(c, chat_id, ids):
     ids = list(set(ids))
