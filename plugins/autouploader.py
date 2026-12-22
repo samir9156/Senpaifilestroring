@@ -8,10 +8,10 @@ import time
 import zipfile
 
 import requests
-from pyrogram import Client, filters
+from pyrogram import Client, filters, StopTransmission
 from pyrogram.errors import FloodWait
 from pyrogram.handlers import MessageHandler
-from pyrogram.types import InputMediaPhoto
+from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
 import database
 from config import API_ID, API_HASH, ADMIN_ID
@@ -157,11 +157,24 @@ def render(tpl, vals):
     return re.sub(r"\{(\w+)\}", lambda m: str(vals.get(m.group(1).lower(), m.group(0))), tpl)
 
 
+# Mathematical Bold Unicode — button labels isi font me jaate hain: 480p -> 𝟒𝟖𝟎𝐩, Join Main Channel -> 𝐉𝐨𝐢𝐧 𝐌𝐚𝐢𝐧 𝐂𝐡𝐚𝐧𝐧𝐞𝐥
+_BOLD = {}
+for _i in range(26):
+    _BOLD[chr(ord("A") + _i)] = chr(0x1D400 + _i)
+    _BOLD[chr(ord("a") + _i)] = chr(0x1D41A + _i)
+for _i in range(10):
+    _BOLD[chr(ord("0") + _i)] = chr(0x1D7CE + _i)
+
+
+def bold(s):
+    return "".join(_BOLD.get(ch, ch) for ch in s)
+
+
 def build_rows(links):
     order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [[q, links[q]] for q in order]
+    btns = [[bold(q), links[q]] for q in order]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    join = [JOIN_TEXT, MAIN_LINK]
+    join = [bold(JOIN_TEXT), MAIN_LINK]
     if rows and len(rows[-1]) == 1:
         rows[-1].append(join)
     else:
@@ -390,8 +403,16 @@ async def refresh_post_photo(bot, key):
             print("[UPLOADER] post photo refresh failed:", repr(e))
 
 
+def ctrl_markup(tr):
+    """Admin DM control panel ke buttons — pause state ke hisaab se label badalta hai."""
+    toggle = InlineKeyboardButton("⏸ Pause", callback_data="ul:pause") if tr.paused.is_set() \
+        else InlineKeyboardButton("▶️ Resume", callback_data="ul:resume")
+    return InlineKeyboardMarkup([[toggle, InlineKeyboardButton("⛔ Cancel", callback_data="ul:cancel")]])
+
+
 class Tracker:
-    """Download (0-50%) + upload (50-100%) ka ek hi progress bar output post ke caption me."""
+    """Download (0-50%) + upload (50-100%) ka ek hi progress bar output post ke caption me,
+    aur admin ke DM me bhi (pause/resume/cancel control ke saath) — chahe output post bana ho ya nahi."""
 
     def __init__(self, bot):
         self.bot = bot
@@ -401,26 +422,55 @@ class Tracker:
         self.last = 0.0
         self.touched = set()
         self.created = None
+        self.ctrl_id = None
+        self.cancelled = False
+        self.paused = asyncio.Event()
+        self.paused.set()   # set = chal raha hai, clear = paused
+
+    async def start_ctrl(self, label):
+        try:
+            m = await self.bot.send_message(ADMIN_ID, "⏳ <b>%s</b>\n%s" % (label, status_line("", 0, self.start)),
+                                            reply_markup=ctrl_markup(self))
+            self.ctrl_id = m.id
+        except Exception as e:
+            print("[UPLOADER] ctrl msg failed:", repr(e))
 
     async def _push(self, pct):
         try:
             now = time.time()
             if now - self.last < PROGRESS_EVERY:
                 return
-            entry = U()["eps"].get(self.key) if self.key else None
-            if not entry or not entry.get("post"):
-                return
             self.last = now
-            self.touched.add(self.key)
-            await edit_post(self.bot, entry, self.key, status_line(self.quality, pct, self.start), quick=True)
+            line = status_line(self.quality, pct, self.start)
+            entry = U()["eps"].get(self.key) if self.key else None
+            if entry and entry.get("post"):
+                self.touched.add(self.key)
+                await edit_post(self.bot, entry, self.key, line, quick=True)
+            if self.ctrl_id:
+                try:
+                    await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id, line, reply_markup=ctrl_markup(self))
+                except Exception as e:
+                    if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+                        print("[UPLOADER] ctrl edit failed:", repr(e))
         except Exception as e:
             print("[UPLOADER] progress error:", repr(e))
 
+    async def _gate(self):
+        """Har progress tick pe cancel/pause check. StopTransmission raise karne se pyrogram
+        download/upload turant aur cleanly ruk jata hai (crash nahi), aur None return karta hai."""
+        if self.cancelled:
+            raise StopTransmission
+        await self.paused.wait()
+        if self.cancelled:
+            raise StopTransmission
+
     async def on_download(self, cur, tot):
+        await self._gate()
         if tot:
             await self._push(cur * 50 / tot)
 
     async def on_upload(self, cur, tot):
+        await self._gate()
         if tot:
             await self._push(50 + cur * 50 / tot)
 
@@ -431,9 +481,16 @@ class Tracker:
             if entry and entry.get("post"):
                 await edit_post(self.bot, entry, k, None)
         self.touched.clear()
+        if self.ctrl_id:
+            try:
+                await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id,
+                                                  "⛔ Cancel ho gaya." if self.cancelled else "✅ Done.")
+            except Exception:
+                pass
+            self.ctrl_id = None
 
     async def rollback(self):
-        """Upload fail ho gaya aur post me koi quality nahi hai -> khali post delete."""
+        """Upload fail/cancel ho gaya aur post me koi quality nahi hai -> khali post delete."""
         k, self.created = self.created, None
         entry = U()["eps"].get(k) if k else None
         if entry and entry.get("post") and not entry["links"]:
@@ -448,6 +505,7 @@ class Tracker:
 
 # ───────────────── main flow ─────────────────
 QUEUE = None
+ACTIVE = None   # current Tracker — single worker hai, isliye ek waqt me ek hi job active hoti hai
 
 
 async def notify(bot, text):
@@ -458,6 +516,7 @@ async def notify(bot, text):
 
 
 async def process(bot, user, msg):
+    global ACTIVE
     cfg = U()
     media = msg.video or msg.document
     if media is None:
@@ -475,6 +534,7 @@ async def process(bot, user, msg):
     pre_key = pre_resolve(info)
 
     tr = Tracker(bot)
+    ACTIVE = tr
     h0 = getattr(media, "height", 0) or 0
     if h0:
         tr.quality = q_from_size(h0, getattr(media, "width", 0) or 0)
@@ -487,9 +547,12 @@ async def process(bot, user, msg):
     work = os.path.join(WORK, str(msg.id))
     os.makedirs(work, exist_ok=True)
     try:
-        await notify(bot, "⬇️ Download shuru: %s" % (src_text[:80] or "video"))
+        await tr.start_ctrl(src_text[:80] or fname or "video")   # admin DM control panel — pehle hi tick se live
         path = await user.download_media(msg, file_name=os.path.join(work, "src_" + (fname or "video.mp4")),
                                          progress=tr.on_download)
+        if path is None:   # admin ne Cancel dabaya download ke dauran
+            await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
+            return await tr.rollback()
         p = await asyncio.to_thread(probe, path)
         quality = q_from_size(p["h"], p["w"])      # asli quality file ki resolution se, naam me kuch bhi likha ho
         tr.quality = quality
@@ -592,6 +655,9 @@ async def process(bot, user, msg):
                                     thumb=thumb_jpg if os.path.exists(thumb_jpg) else None,
                                     duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                                     progress=tr.on_upload)
+        if sent is None:   # admin ne Cancel dabaya upload ke dauran
+            await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
+            return await tr.rollback()
         token = new_token()
         db.data["links"][token] = {"ids": [sent.id], "secure": False, "timer": LINK_TIMER_MIN * 60, "time": int(time.time())}
         entry["links"][quality] = "https://t.me/%s?start=%s" % (bot.me.username, token)
@@ -608,6 +674,8 @@ async def process(bot, user, msg):
     finally:
         await tr.clear()
         shutil.rmtree(work, ignore_errors=True)
+        if ACTIVE is tr:
+            ACTIVE = None
 
 
 async def worker(bot, user):
@@ -778,6 +846,30 @@ async def thumb_name(c, m):
     await db.save(c)
     await m.reply("✅ Episode %s ka thumbnail (database channel pe stored) + naam save ho gaya." % key)
     await refresh_post_photo(c, key)
+
+
+# ───────── Admin DM control panel: Pause / Resume / Cancel (live job) ─────────
+@Client.on_callback_query(filters.regex(r"^ul:(pause|resume|cancel)$") & admin_f)
+async def ul_ctrl(c, cq):
+    tr = ACTIVE
+    if not tr:
+        return await cq.answer("Koi active job nahi hai.", show_alert=True)
+    action = cq.data.split(":")[1]
+    if action == "pause":
+        tr.paused.clear()
+        await cq.answer("⏸ Paused")
+    elif action == "resume":
+        tr.paused.set()
+        await cq.answer("▶️ Resume")
+    else:
+        tr.cancelled = True
+        tr.paused.set()   # paused tha to pehle unblock karo taaki StopTransmission turant fire ho
+        await cq.answer("⛔ Cancel ho raha hai...")
+    try:
+        await cq.message.edit_reply_markup(ctrl_markup(tr))
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+            print("[UPLOADER] ctrl button refresh failed:", repr(e))
 
 
 # ───────── Auto start (main.py edit nahi): db.load ke baad userbot chalu ─────────
