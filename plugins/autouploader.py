@@ -1,783 +1,927 @@
-# plugins/autouploader.py
-import os, re, io, json, time, math, asyncio, tempfile, subprocess, zipfile, traceback, shutil
-from pathlib import Path
+import asyncio
+import json
+import os
+import re
+import shutil
+import subprocess
+import time
+import zipfile
+
 import requests
-from PIL import Image, ImageDraw, ImageFont
-from pyrogram import Client, filters
-from pyrogram.types import InlineKeyboardMarkup, InlineKeyboardButton, InputMediaPhoto
+from pyrogram import Client, filters, StopTransmission
+from pyrogram.errors import FloodWait
+from pyrogram.handlers import MessageHandler
+from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
-from config import (
-    API_ID, API_HASH, ADMIN_ID,
-    SESSION_STRING, SOURCE_CHANNEL, OUTPUT_CHANNEL,
-    MAIN_LINK, LINK_TIMER_MIN, DEFAULT_TITLE,
-    TRACE_API_KEY, TRACE_MIN_SIM, TRACE_MATCH, TRACE_ANILIST_ID,
-    MIN_EP_SECONDS, PROGRESS_EVERY, MAX_CONCURRENT_TRANSMISSIONS
+import database
+from config import API_ID, API_HASH, ADMIN_ID
+from database import db
+from helpers import admin_f, new_token, buttons_markup, safe, BUSY
+from plugins.rename_upload import _make_thumb
+
+# ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session
+SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # jahan se episodes uthane hain
+OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
+MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
+LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
+DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip()
+
+# trace.moe (optional — key empty ho to guest mode, primary identification filename/alias se hoti hai)
+TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()
+TRACE_MIN_SIM = float(os.environ.get("TRACE_MIN_SIM", "0.88"))
+TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()
+TRACE_ANILIST_ID = int(os.environ.get("TRACE_ANILIST_ID", "1735"))
+MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))
+PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))
+MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))
+
+# database.json me "uploader" ka data save/load ho
+database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
+
+WORK = os.path.abspath("downloads/autoup")
+JOIN_TEXT = "Join Main Channel"
+
+DEFAULT_RENAME = "{title} Season {season} Episode {epfull} [{quality}] [@SenpaiAnimess]"
+DEFAULT_CAPTION = (
+    "🌀 <b>╔═══════════════════</b>\n"
+    "        <b>{title_caps}</b>\n\n"
+    "➤ 🎥 Quality ➠ <b>{qualities}</b>\n"
+    "➤ 📚 Season ➠ <b>{season}</b>\n"
+    "➤ 🎬 Episode ➠ <b>{epfull}</b>\n"
+    "➤ 🔊 Audio ➠ Hindi #Official\n\n"
+    "━━━━━━━━━━━━━━ ⚡\n"
+    "<b>Uploaded By</b> ➠ @SenpaiAnimess\n"
+    "━━━━━━━━━━━━━━"
 )
-import database as db
-from helpers import bold, send_content, BUSY, safe_edit, fmt_size
+CAPTION_HELP = ("📝 Caption bhejo (HTML/bold/italic chalega).\n\nPlaceholders:\n"
+                "{title} {title_caps} {season} {ep} {abs} {epfull} {quality} {qualities}\n"
+                "({epfull} = 395(02), {title_caps} = BADE AKSHAR)\n\n"
+                "Default par wapas jaane ke liye: default\nCancel: /cancel")
+RENAME_HELP = ("✏️ Rename format bhejo.\n\nPlaceholders:\n{title} {season} {ep} {abs} {epfull} {quality}\n\n"
+               "Example:\n{title} Season {season} Episode {epfull} [{quality}] [@SenpaiAnimess]\n\n"
+               "Default par wapas jaane ke liye: default\nCancel: /cancel")
 
-try:
-    from database import U
-except Exception:
-    def U():
-        return getattr(db, "user_data", {}) if hasattr(db, "user_data") else {}
 
-admin_f = filters.user(ADMIN_ID)
+def U():
+    u = db.data.setdefault("uploader", {})
+    for k, v in (("on", True), ("caption", None), ("rename", None), ("eps", {}), ("alias", {}), ("seen", [])):
+        u.setdefault(k, v)
+    return u
 
-# ---------------- globals ----------------
-ACTIVE = None
-USERBOT = None
-BAD_SYMBOLS = "🔴🔵🟥🟦⭕🔘⚪⚫🟢🟡"
-HINDI_KEYS = ("hindi", "hin", "हिंदी", "हिन्दी")
 
-def clean_text(t):
-    if not t:
-        return ""
-    for ch in BAD_SYMBOLS:
-        t = t.replace(ch, "")
-    return re.sub(r"[ \t]{2,}", " ", t).strip()
-
-def _entries():
-    for attr in ("entries", "episodes", "data"):
-        v = getattr(db, attr, None)
-        if isinstance(v, dict):
-            if attr == "data" and isinstance(v.get("entries"), dict):
-                return v["entries"]
-            return v
-    return {}
-
-def _aliases():
-    return getattr(db, "aliases", {}) or {}
-
-async def _save(bot=None):
-    try:
-        if hasattr(db, "save"):
-            res = db.save(bot) if bot is not None else db.save()
-            if asyncio.iscoroutine(res):
-                await res
-        if hasattr(db, "dirty"):
-            db.dirty = False
-    except Exception:
-        pass
-
-def _set_rename(val):
-    try:
-        U()["rename"] = val
-    except Exception:
-        pass
-
-def _get_rename():
-    try:
-        return U().get("rename")
-    except Exception:
-        return None
-
-# ---------------- ffprobe / quality / hindi audio ----------------
-def probe(path):
-    p = subprocess.run(
-        ["ffprobe", "-v", "quiet", "-print_format", "json", "-show_format", "-show_streams", path],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
-    )
-    if p.returncode != 0:
-        raise RuntimeError(f"ffprobe fail: {p.stderr[-500:]}")
-    return json.loads(p.stdout)
-
-def q_from_res(w, h):
-    if h >= 1000: return "1080p"
-    if h >= 650:  return "720p"
-    if h >= 420:  return "480p"
-    if h >= 320:  return "360p"
-    return f"{h}p"
-
-def has_hindi_audio(info, filename="", caption=""):
-    streams = info.get("streams", [])
-    audios = [s for s in streams if s.get("codec_type") == "audio"]
-    if not audios:
-        return False, None
-
-    for idx, s in enumerate(audios):
-        tags = s.get("tags") or {}
-        lang = str(tags.get("language", "")).lower()
-        title = str(tags.get("title", "")).lower()
-        if lang in ("hin", "hi") or any(k in title for k in HINDI_KEYS):
-            return True, f"0:a:{idx}"
-
-    text = f"{filename} {caption}".lower()
-    fn_hindi = any(k in text for k in ("hindi", "hin", "multi audio", "multi-audio"))
-    if not fn_hindi:
-        return False, None
-
-    # filename me Hindi/multi audio hai; internal tags missing ya multi audio hai
-    for idx, s in enumerate(audios):
-        tags = s.get("tags") or {}
-        lang = str(tags.get("language", "")).lower()
-        title = str(tags.get("title", "")).lower()
-        if lang not in ("jpn", "japanese", "eng", "english") and "japan" not in title and "english" not in title:
-            return True, f"0:a:{idx}"
-    return True, "0:a:0"
-
-# ---------------- episode / anime parsing (primary, no trace API dependency) ----------------
-def parse_episode_info(name):
-    base = os.path.splitext(os.path.basename(name))[0]
-    raw = clean_text(base)
-
-    season = paren = abs_ep = None
-    m = re.search(r"S(\d{1,2})\s*[-_. ]?\s*E(?:p)?\s*(\d{1,4})", raw, re.I)
+# ───────────────── pure helpers ─────────────────
+def parse_info(text):
+    """Episode info nikalta hai: title, season, abs (Episode 380), ep (in-season, bracket wala (08))."""
+    t = text or ""
+    season = ep = paren = None
+    m = re.search(r"season\s*[:\-]?\s*(\d+)", t, re.I) or re.search(r"\bs(\d{1,2})\s*e\d", t, re.I)
     if m:
-        season, paren = int(m.group(1)), int(m.group(2))
-    if not season:
-        m2 = re.search(r"Season\s*(\d{1,2}).*?(?:Episode|Ep|E)?\s*(\d{1,4})\b", raw, re.I)
-        if m2:
-            season, paren = int(m2.group(1)), int(m2.group(2))
-    m3 = re.search(r"(?:Episode|Ep|E)\s*[-_. ]?(\d{1,4})\b", raw, re.I)
-    if m3:
-        val = int(m3.group(1))
-        if val <= 500:
-            abs_ep = val
-    m4 = re.search(r"\b(\d{1,2})x(\d{2,4})\b", raw, re.I)
-    if m4:
-        season, paren = int(m4.group(1)), int(m4.group(2))
-    if abs_ep is None:
-        m5 = re.search(r"(?:^|[\s_\-\[])(\d{3,4})(?:[\s_\-\]]|$)", raw)
-        if m5:
-            v = int(m5.group(1))
-            if 1 <= v <= 2000:
-                abs_ep = v
+        season = int(m.group(1))
+    m = (re.search(r"episode\s*[:\-]?\s*(\d+)\s*(?:\(\s*(\d+)\s*\))?", t, re.I)
+         or re.search(r"\bs\d{1,2}\s*e(\d{1,4})", t, re.I)
+         or re.search(r"\bep?\.?\s*[:\-]?\s*(\d{1,4})", t, re.I))
+    if m:
+        ep = int(m.group(1))
+        if m.re.groups >= 2 and m.group(2):
+            paren = int(m.group(2))
+    title = None
+    t_clean = re.sub(r"^\s*(\[[^\]]*\]\s*)+", "", t)
+    m = re.match(r"\s*(.+?)\s+(?:season|s\d{1,2}\s*e|episode|ep\b)", t_clean, re.I)
+    if m:
+        title = re.sub(r"[\[\]_]+", " ", m.group(1)).strip(" -")
+    return {"title": title or DEFAULT_TITLE, "season": season, "abs": ep, "paren": paren}
 
-    title = raw
-    cut = re.search(r"(S\d{1,2}\s*E|Season\s*\d+|Episode\s*\d+|E\d{2,4}\b|\d{3,4}\s*\[)", raw, re.I)
-    if cut:
-        title = raw[:cut.start()].strip(" -_.([")
-    title = re.sub(r"\[[^\]]*\]|\([^\)]*\)", " ", title)
-    title = re.sub(r"\b(BluRay|WEB-DL|WEBRip|x264|x265|HEVC|AAC|DD2\.0|ESub|Multi Audio|1080p|720p|480p|360p)\b", " ", title, flags=re.I)
-    title = re.sub(r"\s+", " ", title).strip(" -_.")
 
-    return {
-        "title": title or DEFAULT_TITLE,
-        "season": season,
-        "paren": paren,
-        "abs": abs_ep,
-        "raw": raw
-    }
+def parse_source(text):
+    info = parse_info(text)
+    t = text or ""
+    m = re.search(r"\bs(\d{1,2})\s*e(\d{1,4})\b", t, re.I)
+    if m and not re.search(r"episode\s*[:\-]?\s*\d", t, re.I):
+        info["season"] = int(m.group(1))
+        info["paren"] = int(m.group(2))
+        info["abs"] = None
+    return info
 
-def resolve_key(parsed):
-    aliases = _aliases()
-    if parsed["season"] and parsed["paren"]:
-        k = f"s{parsed['season']}e{parsed['paren']}"
-        if k in aliases:
-            return str(aliases[k]), k
-    if parsed["abs"]:
-        return str(parsed["abs"]), None
-    if parsed["paren"]:
-        return str(parsed["paren"]), None
-    return None, None
 
-def anime_ok(title, filename, caption):
-    txt = f"{title} {filename} {caption}".lower()
-    if TRACE_MATCH and TRACE_MATCH.lower() in txt:
-        return True
-    # common Naruto Shippuden detection
-    if "naruto" in txt and "shippuden" in txt:
-        return True
-    return False
+def alias_keys(info):
+    ks = []
+    if info["season"] and info["paren"]:
+        ks.append("s%de%d" % (info["season"], info["paren"]))
+    return ks
 
-# ---------------- trace.moe optional fallback (no key = guest, fail-safe) ----------------
-def grab_frame(path):
-    try:
-        info = probe(path)
-        dur = float(info["format"].get("duration", 0) or 0)
-        ts = max(5.0, dur * 0.35)
-        out = os.path.join(tempfile.gettempdir(), f"trace_{int(time.time()*1000)}.jpg")
-        subprocess.run(
-            ["ffmpeg", "-y", "-ss", str(ts), "-i", path, "-frames:v", "1", "-q:v", "3", out],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        return out if os.path.exists(out) and os.path.getsize(out) > 1000 else None
-    except Exception:
-        return None
 
-def trace_me_fallback(path):
-    try:
-        frame = grab_frame(path)
-        if not frame:
-            return None
-        headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
-        params = {}
-        if TRACE_ANILIST_ID:
-            params["anilist_id"] = TRACE_ANILIST_ID
-        with open(frame, "rb") as f:
-            r = requests.post("https://api.trace.moe/search", params=params,
-                              files={"image": f}, headers=headers, timeout=15)
-        try:
-            os.remove(frame)
-        except Exception:
-            pass
-        if r.status_code != 200:
-            return None
-        docs = r.json().get("result") or []
-        if not docs:
-            return None
-        top = docs[0]
-        sim = float(top.get("similarity", 0))
-        t = f"{top.get('anime','')} {top.get('filename','')}".lower()
-        if sim >= TRACE_MIN_SIM and (not TRACE_MATCH or TRACE_MATCH.lower() in t):
-            return top
-    except Exception:
-        pass
+def lookup_key(info):
+    cfg = U()
+    cands = []
+    if info["season"] and info["abs"] is not None:
+        cands.append("s%de%d" % (info["season"], info["abs"]))
+    if info["abs"] is not None:
+        cands.append(str(info["abs"]))
+    for k in cands:
+        if k in cfg["alias"]:
+            return cfg["alias"][k]
+        if k in cfg["eps"]:
+            return k
+    return str(info["abs"]) if info["abs"] is not None else None
+
+
+def pre_resolve(info):
+    cfg = U()
+    if info["season"] and info["paren"]:
+        k = cfg["alias"].get("s%de%d" % (info["season"], info["paren"]))
+        if k:
+            return k
+    if info["abs"] is not None:
+        return lookup_key(info)
     return None
 
-# ---------------- thumbnail / placeholder ----------------
-def make_placeholder(title, ep_key):
-    img = Image.new("RGB", (1280, 720), (18, 18, 24))
-    d = ImageDraw.Draw(img)
-    try:
-        font_big = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 72)
-        font_sm  = ImageFont.truetype("/usr/share/fonts/truetype/dejavu/DejaVuSans-Bold.ttf", 40)
-    except Exception:
-        font_big = ImageFont.load_default()
-        font_sm = ImageFont.load_default()
-    d.text((60, 260), clean_text(title), fill=(255, 165, 0), font=font_big)
-    d.text((60, 360), f"Episode {ep_key}", fill=(255, 255, 255), font=font_sm)
-    d.text((60, 430), "@SenpaiAnimess", fill=(180, 180, 200), font=font_sm)
-    p = os.path.join(tempfile.gettempdir(), f"placeholder_{ep_key}.jpg")
-    img.save(p, quality=88)
-    return p
 
-def grab_video_thumb(path, ep_key):
+def anime_ok(text):
+    """Naruto Shippuden check compulsory."""
+    tl = (text or "").lower()
+    if TRACE_MATCH and TRACE_MATCH in tl:
+        return True
+    return ("naruto" in tl and "shippuden" in tl)
+
+
+def has_hindi_audio(p, text=""):
+    """Hindi audio stream tag ya filename/caption me Hindi/Multi Audio hona chahiye."""
+    audios = p.get("audios") or []
+    if not audios:
+        return False, None
+    for i, s in enumerate(audios):
+        tags = s.get("tags") or {}
+        lang = str(tags.get("language", "")).lower()
+        title = str(tags.get("title", "")).lower()
+        if lang in ("hin", "hi") or "hindi" in title:
+            return True, "0:a:%d" % i
+    tl = (text or "").lower()
+    if ("hindi" in tl) or ("multi audio" in tl) or ("multi-audio" in tl):
+        for i, s in enumerate(audios):
+            tags = s.get("tags") or {}
+            lang = str(tags.get("language", "")).lower()
+            title = str(tags.get("title", "")).lower()
+            if lang in ("jpn", "japanese", "eng", "english") or "japan" in title or "english" in title:
+                continue
+            return True, "0:a:%d" % i
+        return True, "0:a:0"
+    return False, None
+
+
+def q_from_size(h, w=0):
+    if h >= 1800 or w >= 3000:
+        return "2160p"
+    if h >= 900 or w >= 1800:
+        return "1080p"
+    if h >= 600 or w >= 1200:
+        return "720p"
+    if h >= 400 or w >= 800:
+        return "480p"
+    return "360p"
+
+
+def render(tpl, vals):
+    return re.sub(r"\{(\w+)\}", lambda m: str(vals.get(m.group(1).lower(), m.group(0))), tpl)
+
+
+# Mathematical Bold Unicode
+_BOLD = {}
+for _i in range(26):
+    _BOLD[chr(ord("A") + _i)] = chr(0x1D400 + _i)
+    _BOLD[chr(ord("a") + _i)] = chr(0x1D41A + _i)
+for _i in range(10):
+    _BOLD[chr(ord("0") + _i)] = chr(0x1D7CE + _i)
+
+
+def bold(s):
+    return "".join(_BOLD.get(ch, ch) for ch in s)
+
+
+_QLABEL = {"2160p": "4K"}
+
+
+def qlabel(q):
+    return _QLABEL.get(q, q)
+
+
+def build_rows(links):
+    """Blue/red symbols hataye — ab sirf bold '480p - Link' aur 'Join Main Channel'."""
+    order = sorted(links, key=lambda q: int(q[:-1]))
+    btns = [[bold(qlabel(q)) + " - " + bold("Link"), links[q]] for q in order]
+    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
+    join = [bold(JOIN_TEXT), MAIN_LINK]
+    if rows and len(rows[-1]) == 1:
+        rows[-1].append(join)
+    else:
+        rows.append([join])
+    return rows, order
+
+
+def safe_name(s):
+    return re.sub(r"[\\/:*?\"<>|\r\n]+", " ", s).strip()
+
+
+def set_entry(info, tpl=None, thumb=None):
+    cfg = U()
+    key = str(info["abs"])
+    e = cfg["eps"].setdefault(key, {"thumb": None, "tpl": None, "post": None, "links": {}})
+    if thumb:
+        e["thumb"] = thumb
+    if tpl:
+        e["tpl"] = tpl
+    e["title"] = info["title"]
+    e["season"] = info["season"]
+    e["paren"] = info["paren"]
+    for k in alias_keys(info):
+        cfg["alias"][k] = key
+    db.dirty = True
+    return key
+
+
+def fix_tpl(tpl):
+    if "{quality}" in tpl.lower():
+        return tpl
+    t2 = re.sub(r"\[\s*\d{3,4}p\s*\]", "[{Quality}]", tpl, flags=re.I)
+    if t2 != tpl:
+        return t2
+    return tpl + " [{Quality}]"
+
+
+def vals_for(entry, key, quality="", qualities=""):
+    title = entry.get("title") or DEFAULT_TITLE
+    season = entry.get("season") or ""
+    paren = entry.get("paren")
+    ep = "%02d" % int(paren) if paren else ""
+    return {"title": title, "title_caps": title.upper(), "season": season, "abs": key, "ep": ep,
+            "epfull": ("%s(%s)" % (key, ep)) if ep else key,
+            "quality": quality, "qualities": qualities or quality}
+
+
+def post_text(entry, key, status=None):
+    order = sorted(entry["links"], key=lambda q: int(q[:-1]))
+    vals = vals_for(entry, key, qlabel(order[-1]) if order else "",
+                     ", ".join(qlabel(q) for q in order) or "Coming soon")
+    cap = render(U().get("caption") or DEFAULT_CAPTION, vals)
+    if status:
+        cap += "\n\n" + status
+    return cap[:1024]
+
+
+def post_markup(entry):
+    return buttons_markup(build_rows(entry["links"])[0])
+
+
+def fmt_time(sec):
+    sec = int(max(sec, 0))
+    m, s = divmod(sec, 60)
+    h, m = divmod(m, 60)
+    return ("%dh %dm" % (h, m)) if h else ("%dm %ds" % (m, s))
+
+
+def bar(pct, n=10):
+    f = max(0, min(n, int(pct * n / 100)))
+    return "▰" * f + "▱" * (n - f)
+
+
+def fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit)
+        n /= 1024.0
+
+
+def status_line(quality, pct, start, phase="download", mbs=0.0, cur_bytes=0, tot_bytes=0):
+    """Speed ab MB/s me (Mbps nahi)."""
+    pct = max(0, min(100, pct))
+    el = time.time() - start
+    eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
+    verb = "Server se download" if phase == "download" else "Channel pe upload"
+    spd = (" • 🚀 %.2f MB/s" % mbs) if mbs > 0 else ""
+    size = (" • 📦 %s / %s" % (fmt_size(cur_bytes), fmt_size(tot_bytes))) if tot_bytes else ""
+    return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s%s" % (quality or "Naya quality", verb, bar(pct),
+                                                                      int(pct), size, spd, eta)
+
+
+# ───────────────── ffmpeg ─────────────────
+def probe(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-print_format", "json", "-show_streams", "-show_format", path],
+                       capture_output=True, text=True)
+    d = json.loads(r.stdout or "{}")
+    streams = d.get("streams", [])
+    v = next((s for s in streams if s.get("codec_type") == "video"), {})
+    audios = [s for s in streams if s.get("codec_type") == "audio"]
+    dur = float(d.get("format", {}).get("duration") or v.get("duration") or 0)
+    return {"w": int(v.get("width") or 0), "h": int(v.get("height") or 0), "dur": dur,
+            "audio": bool(audios), "audios": audios}
+
+
+def is_silent(path, dur):
+    start = max(0, dur * 0.25)
+    r = subprocess.run(["ffmpeg", "-v", "info", "-ss", str(start), "-t", "90", "-i", path,
+                        "-vn", "-af", "volumedetect", "-f", "null", "-"], capture_output=True, text=True)
+    m = re.search(r"max_volume:\s*(-?[\d.]+|-inf)\s*dB", r.stderr)
+    if not m:
+        return False
+    return m.group(1) == "-inf" or float(m.group(1)) < -60
+
+
+def grab_frame(path, out, dur):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(min(30, dur / 3 if dur else 5)), "-i", path,
+                    "-frames:v", "1", out], capture_output=True)
+    return os.path.exists(out)
+
+
+def make_placeholder(out, title, key):
+    from PIL import Image, ImageDraw, ImageFont
+    im = Image.new("RGB", (1280, 720), (16, 16, 22))
+    d = ImageDraw.Draw(im)
+    for y in range(720):
+        d.line([(0, y), (1280, y)], fill=(16 + y // 24, 16, 22 + y // 18))
     try:
-        out = os.path.join(tempfile.gettempdir(), f"vthumb_{ep_key}.jpg")
-        subprocess.run(
-            ["ffmpeg", "-y", "-ss", "10", "-i", path, "-frames:v", "1", "-q:v", "4", out],
-            stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL
-        )
-        return out if os.path.exists(out) and os.path.getsize(out) > 1000 else None
+        f1 = ImageFont.truetype("DejaVuSans-Bold.ttf", 72)
+        f2 = ImageFont.truetype("DejaVuSans-Bold.ttf", 46)
+    except Exception:
+        f1 = f2 = ImageFont.load_default()
+    d.text((70, 260), (title or DEFAULT_TITLE).upper()[:28], font=f1, fill=(255, 90, 90))
+    d.text((70, 370), "Episode %s" % key, font=f2, fill=(235, 235, 235))
+    im.save(out, "JPEG", quality=92)
+    return out
+
+
+def grab_frame_at(path, out, sec):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, sec)), "-i", path,
+                    "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", out], capture_output=True)
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+def to_mp4(src, dst):
+    r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-map", "0:a", "-sn",
+                        "-c", "copy", "-movflags", "+faststart", dst], capture_output=True, text=True)
+    return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
+
+
+# ───────────────── trace.moe (optional guest fallback) ─────────────────
+def _trace_sync(jpg):
+    headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
+    with open(jpg, "rb") as f:
+        r = requests.post("https://api.trace.moe/search", params={"anilistInfo": "1", "cutBorders": "1"},
+                          files={"image": f}, headers=headers, timeout=60)
+    try:
+        d = r.json()
+    except Exception:
+        raise RuntimeError("trace.moe HTTP %s" % r.status_code)
+    if r.status_code != 200 or d.get("error"):
+        raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
+    return d.get("result") or []
+
+
+def _title_ok(a):
+    if isinstance(a, dict):
+        names = " ".join(str(v) for v in (a.get("title") or {}).values() if v)
+        names += " " + " ".join(str(x) for x in (a.get("synonyms") or []))
+        return TRACE_MATCH in names.lower()
+    return a == TRACE_ANILIST_ID
+
+
+def _ep_int(v):
+    try:
+        return int(v)
     except Exception:
         return None
 
-# ---------------- tracker (MB/s, no blue/red symbols) ----------------
-def fmt_eta(sec):
-    if not sec or sec <= 0 or math.isinf(sec):
-        return "--"
-    sec = int(sec)
-    m, s = divmod(sec, 60)
-    return f"{m}m {s}s"
 
-class Tracker:
-    def __init__(self, bot, admin_id, name, ep_key, total_bytes=0):
-        self.bot = bot
-        self.admin_id = admin_id
-        self.name = clean_text(name)
-        self.ep_key = ep_key
-        self.total_bytes = max(total_bytes, 1)
-        self.phase = "download"
-        self.pct = 0.0
-        self.speed_mbs = 0.0
-        self.cur = 0
-        self.tot = 1
-        self.paused = asyncio.Event()
-        self.paused.set()
-        self.cancelled = False
-        self._last_t = time.time()
-        self._last_b = 0
-        self._last_flush = 0
-        self.dm_msg = None
-        self.post_msg_id = None
+async def trace_episode(path, dur, work):
+    base = dur if dur and dur > 0 else 600
+    err = None
+    for i, frac in enumerate((0.5, 0.35)):
+        jpg = os.path.join(work, "trace%d.jpg" % i)
+        if not await asyncio.to_thread(grab_frame_at, path, jpg, base * frac):
+            continue
+        try:
+            res = await asyncio.to_thread(_trace_sync, jpg)
+        except Exception as e:
+            return None, None, str(e)
+        for r in res:
+            ep = _ep_int(r.get("episode"))
+            sim = float(r.get("similarity") or 0)
+            if ep and sim >= TRACE_MIN_SIM and _title_ok(r.get("anilist")):
+                return ep, sim, None
+        err = "trace.moe se pakka match nahi mila"
+    return None, None, err
 
-    async def gate(self):
-        await self.paused.wait()
-        if self.cancelled:
-            raise asyncio.CancelledError("cancelled by admin")
 
-    def update(self, current, total):
-        now = time.time()
-        dt = now - self._last_t
-        if dt >= 0.7:
-            self.speed_mbs = max(0.0, (current - self._last_b) / (dt * 1024 * 1024))
-            self._last_t = now
-            self._last_b = current
-        self.cur, self.tot = current, max(total, 1)
-        frac = min(1.0, max(0.0, current / max(total, 1)))
-        self.pct = (frac * 50.0) if self.phase == "download" else (50.0 + frac * 50.0)
-        self.total_bytes = max(self.total_bytes, total)
+# ───────────────── output channel post + progress ─────────────────
+async def edit_post(bot, entry, key, status=None, quick=False):
+    cap = post_text(entry, key, status)
+    for _ in range(2):
+        try:
+            await bot.edit_message_caption(OUTPUT_CHANNEL, entry["post"], cap, reply_markup=post_markup(entry))
+            return True
+        except FloodWait as e:
+            if quick:
+                return False
+            await asyncio.sleep(e.value + 1)
+        except Exception as e:
+            if "MESSAGE_NOT_MODIFIED" in str(e).upper():
+                return True
+            print("[UPLOADER] post edit failed:", repr(e))
+            return False
+    return False
 
-    def bar(self, width=18):
-        f = int(width * self.pct / 100.0)
-        return "█" * f + "░" * (width - f)
-
-    def status_line(self):
-        if self.cancelled:
-            return "Cancelled"
-        if not self.paused.is_set():
-            return "Paused"
-        ph = "Downloading" if self.phase == "download" else "Uploading"
-        return f"{ph} • {self.pct:.1f}% • {self.speed_mbs:.2f} MB/s"
-
-    def render(self):
-        line1 = f"📄 {self.name} [{self.ep_key}]"
-        line2 = f"{self.bar()} {self.pct:.1f}%"
-        line3 = self.status_line()
-        return f"{line1}\n{line2}\n{line3}"
-
-    def ctrl_markup(self):
-        if self.cancelled:
-            return None
-        if self.paused.is_set():
-            return InlineKeyboardMarkup([
-                [InlineKeyboardButton("⏸ Pause", callback_data="ul:pause"),
-                 InlineKeyboardButton("✖ Cancel", callback_data="ul:cancel")]
-            ])
-        return InlineKeyboardMarkup([
-            [InlineKeyboardButton("▶ Resume", callback_data="ul:resume"),
-             InlineKeyboardButton("✖ Cancel", callback_data="ul:cancel")]
-        ])
-
-    async def flush(self, force=False):
-        now = time.time()
-        if not force and (now - self._last_flush) < PROGRESS_EVERY:
-            return
-        self._last_flush = now
-        if self.dm_msg:
-            try:
-                await self.dm_msg.edit_text(self.render(), reply_markup=self.ctrl_markup())
-            except Exception:
-                pass
-
-async def dl_progress(current, total, tr: Tracker):
-    tr.phase = "download"
-    tr.update(current, total)
-    await tr.gate()
-    await tr.flush()
-
-async def ul_progress(current, total, tr: Tracker):
-    tr.phase = "upload"
-    tr.update(current, total)
-    await tr.gate()
-    await tr.flush()
-
-# ---------------- caption / buttons ----------------
-def build_rows(ep):
-    quals = ep.get("qualities") or {}
-    row = []
-    for q in ("480p", "720p", "1080p"):
-        if q in quals and quals[q]:
-            url = quals[q] if isinstance(quals[q], str) else quals[q].get("link")
-            if url:
-                row.append(InlineKeyboardButton(f"{bold(q)} - {bold('Link')}", url=url))
-    rows = []
-    if row:
-        rows.append(row)
-    rows.append([InlineKeyboardButton(bold("Join Main Channel"), url=MAIN_LINK)])
-    return InlineKeyboardMarkup(rows)
-
-def default_caption(ep, key):
-    title = clean_text(ep.get("title") or DEFAULT_TITLE)
-    season = ep.get("season") or ""
-    paren = ep.get("paren") or ""
-    label = f"Season {season} Episode {key}" if season else f"Episode {key}"
-    if paren:
-        label += f"({int(paren):02d})"
-    base = clean_text(ep.get("tpl") or f"{title} {label} [@SenpaiAnimess]")
-    quals = ep.get("qualities") or {}
-    lines = [f"<b>{base}</b>"]
-    if quals:
-        for q in ("480p", "720p", "1080p"):
-            if q in quals:
-                lines.append(f"• {bold(q)} : Ready")
-    else:
-        lines.append("Coming soon...")
-    return "\n".join(lines)
-
-# ---------------- compulsory post + thumb fallback ----------------
-async def ensure_post(bot, key, ep, tr: Tracker):
-    if ep.get("post"):
-        tr.post_msg_id = ep["post"]
-        return ep["post"]
-
-    thumb = ep.get("thumb") or None
-    temp_thumb = None
-    if not thumb:
-        src = ep.get("_local_path")
-        if src:
-            temp_thumb = grab_video_thumb(src, key)
-            thumb = temp_thumb
-    if not thumb:
-        thumb = make_placeholder(ep.get("title") or DEFAULT_TITLE, key)
-
-    cap = default_caption(ep, key) + "\n\n⏳ Coming soon..."
-    m = await bot.send_photo(OUTPUT_CHANNEL, thumb, caption=cap, reply_markup=build_rows(ep))
-    ep["post"] = m.id
-    tr.post_msg_id = m.id
-    await _save(bot)
-
-    if temp_thumb:
-        try: os.remove(temp_thumb)
-        except Exception: pass
-    return m.id
 
 async def refresh_post_photo(bot, key):
-    ep = _entries().get(key)
-    if not ep or not ep.get("post") or not ep.get("thumb"):
+    entry = U()["eps"].get(key)
+    if not entry or not entry.get("post") or not entry.get("frame_thumb") or not entry.get("thumb"):
         return
     try:
-        cap = default_caption(ep, key)
-        await bot.edit_message_media(
-            OUTPUT_CHANNEL, ep["post"],
-            InputMediaPhoto(ep["thumb"], caption=cap)
-        )
-    except Exception:
-        pass
+        await bot.edit_message_media(OUTPUT_CHANNEL, entry["post"],
+                                     InputMediaPhoto(entry["thumb"], caption=post_text(entry, key)),
+                                     reply_markup=post_markup(entry))
+        entry["frame_thumb"] = False
+        db.dirty = True
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+            print("[UPLOADER] post photo refresh failed:", repr(e))
 
-# ---------------- main pipeline ----------------
-async def process_file(client, message):
-    global ACTIVE
-    fname = getattr(message, "file_name", None) or f"{message.id}.mp4"
-    cap_text = message.caption or ""
-    parsed = parse_episode_info(fname + " " + cap_text)
 
-    key, alias_key = resolve_key(parsed)
-    if not key and parsed["abs"]:
-        key = str(parsed["abs"])
+def ctrl_markup(tr):
+    toggle = InlineKeyboardButton("⏸ Pause", callback_data="ul:pause") if tr.paused.is_set() \
+        else InlineKeyboardButton("▶️ Resume", callback_data="ul:resume")
+    return InlineKeyboardMarkup([[toggle, InlineKeyboardButton("⛔ Cancel", callback_data="ul:cancel")]])
 
-    tmpdir = tempfile.mkdtemp(prefix="ul_")
-    src_path = os.path.join(tmpdir, fname)
 
-    tr = Tracker(None, ADMIN_ID, fname, key or "?")
-    ACTIVE = tr
+class Tracker:
+    def __init__(self, bot):
+        self.bot = bot
+        self.key = None
+        self.quality = ""
+        self.start = time.time()
+        self.last = 0.0
+        self.touched = set()
+        self.created = None
+        self.ctrl_id = None
+        self.cancelled = False
+        self.paused = asyncio.Event()
+        self.paused.set()
+        self._prev = {}
 
-    bot = None
-    try:
-        # download using userbot
-        await client.download_media(message, file_name=src_path,
-                                    progress=dl_progress, progress_args=(tr,))
-        if not os.path.exists(src_path):
-            raise RuntimeError("Download fail")
+    async def start_ctrl(self, label):
+        try:
+            line = status_line("", 0, self.start, "download", 0.0)
+            m = await self.bot.send_message(ADMIN_ID, "⏳ <b>%s</b>\n%s" % (label, line),
+                                            reply_markup=ctrl_markup(self))
+            self.ctrl_id = m.id
+        except Exception as e:
+            print("[UPLOADER] ctrl msg failed:", repr(e))
 
-        info = probe(src_path)
-        dur = float(info["format"].get("duration", 0) or 0)
-        if dur < MIN_EP_SECONDS:
-            return
-
-        vstream = next((s for s in info["streams"] if s.get("codec_type") == "video"), None)
-        if not vstream:
-            return
-
-        hindi_ok, audio_map = has_hindi_audio(info, fname, cap_text)
-        if not hindi_ok:
-            # skip non-Hindi
-            return
-
-        if not key:
-            top = trace_me_fallback(src_path)
-            if top and top.get("episode"):
-                key = str(int(top["episode"]))
-            else:
+    async def _push(self, pct, phase, cur_bytes, tot_bytes):
+        try:
+            now = time.time()
+            if now - self.last < PROGRESS_EVERY:
                 return
+            mbs = 0.0
+            prev = self._prev.get(phase)
+            if prev:
+                pb, pt = prev
+                dt = now - pt
+                if dt > 0:
+                    mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # bytes -> MB/s
+            self._prev[phase] = (cur_bytes, now)
+            self.last = now
+            line = status_line(self.quality, pct, self.start, phase, mbs, cur_bytes, tot_bytes)
+            entry = U()["eps"].get(self.key) if self.key else None
+            if entry and entry.get("post"):
+                self.touched.add(self.key)
+                await edit_post(self.bot, entry, self.key, line, quick=True)
+            if self.ctrl_id:
+                try:
+                    await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id, line, reply_markup=ctrl_markup(self))
+                except Exception as e:
+                    if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+                        print("[UPLOADER] ctrl edit failed:", repr(e))
+        except Exception as e:
+            print("[UPLOADER] progress error:", repr(e))
 
-        if not anime_ok(parsed["title"], fname, cap_text):
-            return
+    async def _gate(self):
+        if self.cancelled:
+            raise StopTransmission
+        await self.paused.wait()
+        if self.cancelled:
+            raise StopTransmission
 
-        entries = _entries()
-        ep = entries.get(key)
-        if not ep:
-            ep = {
-                "title": parsed["title"] or DEFAULT_TITLE,
-                "season": parsed["season"],
-                "paren": parsed["paren"],
-                "qualities": {},
-                "thumb": None,
-                "post": None,
-                "tpl": _get_rename()
-            }
-            entries[key] = ep
-        ep["_local_path"] = src_path
+    async def on_download(self, cur, tot):
+        await self._gate()
+        if tot:
+            await self._push(cur * 50 / tot, "download", cur, tot)
 
-        real_q = q_from_res(vstream.get("width", 0), vstream.get("height", 0))
+    async def on_upload(self, cur, tot):
+        await self._gate()
+        if tot:
+            await self._push(50 + cur * 50 / tot, "upload", cur, tot)
 
-        # bot client from main
-        import main as main_mod
-        bot = main_mod.app
-        if bot is None:
-            bot = client
-
-        tr.bot = bot
-        tr.ep_key = key
-
-        # Admin DM control panel
-        try:
-            dm = await bot.send_message(ADMIN_ID, tr.render(), reply_markup=tr.ctrl_markup())
-            tr.dm_msg = dm
-        except Exception:
-            tr.dm_msg = None
-
-        # Compulsory post
-        post_id = await ensure_post(bot, key, ep, tr)
-
-        # rename
-        tpl = ep.get("tpl") or _get_rename() or "{title} Season {season} Episode {ep}({paren:02d}) [{q}] [@SenpaiAnimess].mp4"
-        new_name = tpl.format(
-            title=clean_text(ep.get("title") or DEFAULT_TITLE),
-            season=ep.get("season") or "",
-            ep=key,
-            paren=int(ep.get("paren") or 0),
-            q=real_q
-        )
-        new_name = re.sub(r"\s+", " ", new_name).strip()
-        out_path = os.path.join(tmpdir, new_name)
-        shutil.move(src_path, out_path)
-
-        # upload to storage channel with progress
-        storage_chat = getattr(db, "sid", None)
-        if storage_chat is None:
-            raise RuntimeError("db.sid storage channel set nahi hai")
-
-        up_msg = await bot.send_video(
-            storage_chat, out_path,
-            caption=f"{clean_text(ep.get('title') or DEFAULT_TITLE)} Episode {key} [{real_q}]",
-            progress=ul_progress, progress_args=(tr,)
-        )
-
-        # genlink1 style link (non-secure, 60 min timer)
-        link = None
-        try:
-            link = await send_content(bot, up_msg, secure=False, timer=LINK_TIMER_MIN * 60)
-            if isinstance(link, dict):
-                link = link.get("url") or link.get("link")
-        except Exception:
-            link = None
-
-        if not link and hasattr(up_msg, "link"):
-            link = up_msg.link
-
-        # update entry qualities
-        ep.setdefault("qualities", {})[real_q] = {"link": link, "file_id": up_msg.video.file_id if up_msg.video else None}
-        ep["thumb"] = ep.get("thumb") or None
-        ep.pop("_local_path", None)
-        await _save(bot)
-
-        # final edit output post caption & buttons
-        cap = default_caption(ep, key)
-        try:
-            await bot.edit_message_caption(OUTPUT_CHANNEL, post_id, caption=cap, reply_markup=build_rows(ep))
-        except Exception:
-            pass
-
-        tr.phase = "upload"
-        tr.pct = 100.0
-        await tr.flush(force=True)
-        if tr.dm_msg:
+    async def clear(self):
+        for k in list(self.touched):
+            entry = U()["eps"].get(k)
+            if entry and entry.get("post"):
+                await edit_post(self.bot, entry, k, None)
+        self.touched.clear()
+        if self.ctrl_id:
             try:
-                await tr.dm_msg.edit_text("✅ Done.", reply_markup=None)
+                await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id,
+                                                  "⛔ Cancel ho gaya." if self.cancelled else "✅ Done.",
+                                                  reply_markup=None)
             except Exception:
                 pass
+            self.ctrl_id = None
 
-    except asyncio.CancelledError:
-        # rollback blank post if pehla quality cancel hua
-        if bot and tr.post_msg_id:
-            ep = _entries().get(key or "")
-            if ep and not (ep.get("qualities") or {}):
-                try:
-                    await bot.delete_messages(OUTPUT_CHANNEL, [tr.post_msg_id])
-                    ep["post"] = None
-                    await _save(bot)
-                except Exception:
-                    pass
-        if tr.dm_msg:
-            try: await tr.dm_msg.edit_text("❌ Cancelled.", reply_markup=None)
-            except Exception: pass
-    except Exception as e:
-        try:
-            if bot and tr.dm_msg:
-                await tr.dm_msg.edit_text(f"❌ Error: {str(e)[:300]}", reply_markup=None)
-        except Exception:
-            pass
-    finally:
-        ACTIVE = None
-        try:
-            shutil.rmtree(tmpdir, ignore_errors=True)
-        except Exception:
-            pass
+    async def rollback(self):
+        k, self.created = self.created, None
+        entry = U()["eps"].get(k) if k else None
+        if entry and entry.get("post") and not entry["links"]:
+            try:
+                await self.bot.delete_messages(OUTPUT_CHANNEL, entry["post"])
+            except Exception as e:
+                print("[UPLOADER] rollback delete failed:", repr(e))
+            entry["post"] = None
+            entry["frame_thumb"] = False
+            db.dirty = True
 
-# ---------------- userbot ----------------
-async def start_userbot():
-    global USERBOT
-    if not SESSION_STRING:
-        print("[UPLOADER] SESSION_STRING nahi hai")
-        return None
-    USERBOT = Client(
-        "auto_uploader",
-        api_id=API_ID, api_hash=API_HASH,
-        session_string=SESSION_STRING,
-        max_concurrent_transmissions=MAX_CONCURRENT_TRANSMISSIONS
-    )
 
-    @USERBOT.on_message(filters.chat(SOURCE_CHANNEL) & (filters.video | filters.document))
-    async def _on_src(c, m):
-        await process_file(c, m)
+# ───────────────── main flow ─────────────────
+QUEUE = None
+ACTIVE = None
 
-    await USERBOT.start()
-    print("[UPLOADER] userbot started")
-    return USERBOT
 
-# ---------------- command helpers ----------------
-async def _ask_text(c, m, prompt):
-    await m.reply_text(prompt)
+async def notify(bot, text):
     try:
-        return await c.listen(m.chat.id, filters.text & ~filters.command([]), timeout=300)
-    except Exception:
-        return None
+        await bot.send_message(ADMIN_ID, text, disable_web_page_preview=True)
+    except Exception as e:
+        print("[UPLOADER] notify failed:", repr(e))
 
-RENAME_HELP = (
-    "Rename format bhejo. Available: {title} {season} {ep} {paren} {q}\n"
-    "Default wapas chahiye to `default` likho."
-)
+
+async def process(bot, user, msg):
+    global ACTIVE
+    cfg = U()
+    media = msg.video or msg.document
+    if media is None:
+        return
+    fname = getattr(media, "file_name", None) or ""
+    if msg.document:
+        mime = msg.document.mime_type or ""
+        if not (mime.startswith("video/") or fname.lower().endswith((".mp4", ".mkv"))):
+            return
+    if media.file_unique_id in cfg["seen"]:
+        return
+
+    src_text = " ".join(x for x in (msg.caption, fname) if x)
+
+    # Anime check compulsory (Naruto Shippuden)
+    if not anime_ok(src_text):
+        return
+
+    info = parse_source(src_text)
+    pre_key = pre_resolve(info)
+
+    tr = Tracker(bot)
+    ACTIVE = tr
+    h0 = getattr(media, "height", 0) or 0
+    if h0:
+        tr.quality = q_from_size(h0, getattr(media, "width", 0) or 0)
+    e0 = cfg["eps"].get(pre_key) if pre_key else None
+    if e0 and tr.quality and tr.quality in e0["links"]:
+        return
+    tr.key = pre_key
+
+    work = os.path.join(WORK, str(msg.id))
+    os.makedirs(work, exist_ok=True)
+    try:
+        await tr.start_ctrl(src_text[:80] or fname or "video")
+        path = await user.download_media(msg, file_name=os.path.join(work, "src_" + (fname or "video.mp4")),
+                                         progress=tr.on_download)
+        if path is None:
+            await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
+            return await tr.rollback()
+        p = await asyncio.to_thread(probe, path)
+        quality = q_from_size(p["h"], p["w"])
+        tr.quality = quality
+        if p["dur"] and p["dur"] < MIN_EP_SECONDS:
+            return await notify(bot, "ℹ️ Video chhota hai (%s), episode nahi lagta, skip kiya." % fmt_time(p["dur"]))
+
+        # Hindi Audio check compulsory
+        hindi_ok, audio_idx = await asyncio.to_thread(has_hindi_audio, p, src_text)
+        if not hindi_ok:
+            return await notify(bot, "🔇 %s me Hindi audio nahi mila, skip kiya." % (src_text[:60] or "Video"))
+
+        if not p["audio"] or await asyncio.to_thread(is_silent, path, p["dur"]):
+            return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya." % (src_text[:60], quality))
+
+        # Episode pehchaan: filename/alias primary, trace.moe sirf fallback
+        key = pre_key
+        if not key:
+            t_ep, sim, terr = await trace_episode(path, p["dur"], work)
+            if t_ep:
+                key = str(t_ep)
+                await notify(bot, "🔎 trace.moe: Episode %s (%d%% match)" % (key, round(sim * 100)))
+            elif terr:
+                await notify(bot, "⚠️ %s" % terr)
+        if key is None:
+            return await notify(bot, "⚠️ Episode pehchana nahi gaya, skip kiya:\n%s" % (src_text[:200] or "(no caption)"))
+
+        entry = cfg["eps"].get(key)
+        if entry is None:
+            set_entry({"title": info["title"], "season": info["season"], "abs": int(key), "paren": info["paren"]})
+            entry = cfg["eps"][key]
+        else:
+            if not entry.get("season") and info["season"]:
+                entry["season"] = info["season"]
+            if not entry.get("paren") and info["paren"]:
+                entry["paren"] = info["paren"]
+            if info["season"] and info["paren"]:
+                cfg["alias"].setdefault("s%de%d" % (info["season"], info["paren"]), key)
+            db.dirty = True
+        tr.key = key
+        if quality in entry["links"]:
+            return await notify(bot, "ℹ️ Episode %s %s pehle se post me hai, skip kiya." % (key, quality))
+
+        vals = vals_for(entry, key, quality)
+        tpl = entry.get("tpl") or cfg.get("rename") or DEFAULT_RENAME
+        ext = os.path.splitext(fname)[1].lower() or ".mp4"
+        base = safe_name(render(tpl, vals))
+        final = os.path.join(work, base + ext)
+        if ext == ".mkv":
+            mp4 = os.path.join(work, base + ".mp4")
+            if await asyncio.to_thread(to_mp4, path, mp4):
+                final, ext = mp4, ".mp4"
+                os.remove(path)
+            else:
+                os.replace(path, final)
+        else:
+            os.replace(path, final)
+        name = base + ext
+
+        thumb_jpg = os.path.join(work, "thumb.jpg")
+        use_thumb = False
+        if entry.get("thumb"):
+            try:
+                raw = os.path.join(work, "thumb_raw.jpg")
+                await bot.download_media(entry["thumb"], file_name=raw)
+                await asyncio.to_thread(_make_thumb, raw, thumb_jpg)
+                use_thumb = True
+            except Exception as e:
+                print("[UPLOADER] db thumb failed:", repr(e))
+        frame_jpg = None
+        placeholder = False
+        if not use_thumb:
+            frame_jpg = os.path.join(work, "frame.jpg")
+            if await asyncio.to_thread(grab_frame, final, frame_jpg, p["dur"]):
+                await asyncio.to_thread(_make_thumb, frame_jpg, thumb_jpg)
+            else:
+                frame_jpg = os.path.join(work, "placeholder.jpg")
+                await asyncio.to_thread(make_placeholder, frame_jpg, entry.get("title"), key)
+                placeholder = True
+            await notify(bot, "⚠️ Episode %s ka thumbnail database me nahi hai, %s laga raha hoon. "
+                              "/addautothumb se thumb daloge to post ki photo apne aap badal jayegi."
+                              % (key, "banner (placeholder)" if placeholder else "video ka frame"))
+
+        if not entry.get("post"):
+            photo = entry["thumb"] if use_thumb else frame_jpg
+            post = await bot.send_photo(OUTPUT_CHANNEL, photo,
+                                        caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
+                                        reply_markup=post_markup(entry))
+            entry["post"] = post.id
+            entry["frame_thumb"] = not use_thumb
+            tr.created = key
+            tr.touched.add(key)
+            db.dirty = True
+
+        await notify(bot, "⬆️ Upload: %s" % name)
+        cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
+        sent = await bot.send_video(db.sid, final, caption=cap_file, file_name=name,
+                                    thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,
+                                    duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
+                                    progress=tr.on_upload)
+        if sent is None:
+            await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
+            return await tr.rollback()
+        token = new_token()
+        db.data["links"][token] = {"ids": [sent.id], "secure": False, "timer": LINK_TIMER_MIN * 60, "time": int(time.time())}
+        entry["links"][quality] = "https://t.me/%s?start=%s" % (bot.me.username, token)
+        cfg["seen"] = (cfg["seen"] + [media.file_unique_id])[-500:]
+        tr.created = None
+        tr.touched.add(key)
+        db.dirty = True
+        await db.save(bot)
+        await tr.clear()
+        await notify(bot, "✅ Episode %s %s post ho gaya." % (key, quality))
+    except Exception:
+        await tr.rollback()
+        raise
+    finally:
+        await tr.clear()
+        shutil.rmtree(work, ignore_errors=True)
+        if ACTIVE is tr:
+            ACTIVE = None
+
+
+async def worker(bot, user):
+    while True:
+        msg = await QUEUE.get()
+        try:
+            await process(bot, user, msg)
+        except Exception as e:
+            print("[UPLOADER] error:", repr(e))
+            await notify(bot, "❌ Auto upload error: %s" % e)
+        finally:
+            QUEUE.task_done()
+
+
+async def start_userbot(bot):
+    global QUEUE
+    if not SESSION_STRING:
+        print("[UPLOADER] SESSION_STRING nahi hai -> auto uploader band.")
+        return
+    try:
+        user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING,
+                      in_memory=True, max_concurrent_transmissions=MAX_PAR)
+        await user.start()
+        async for _ in user.get_dialogs():
+            pass
+    except Exception as e:
+        print("[UPLOADER] userbot start failed:", repr(e))
+        await notify(bot, "❌ Userbot start nahi hua (SESSION_STRING check karo): %s" % e)
+        return
+    QUEUE = asyncio.Queue()
+
+    async def on_src(_, m):
+        if U()["on"]:
+            QUEUE.put_nowait(m)
+
+    src_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & (filters.video | filters.document)
+    user.add_handler(MessageHandler(on_src, src_f))
+    asyncio.create_task(worker(bot, user))
+    print("[UPLOADER] userbot online, watching", SOURCE_CHANNEL)
+    await notify(bot, "✅ Auto uploader chalu hai. Source: %s" % SOURCE_CHANNEL)
+
+
+# ───────────────── admin commands ─────────────────
+async def _ask_text(c, m, help_text):
+    r = m.reply_to_message
+    if r and r.text:
+        return r
+    await m.reply(help_text)
+    try:
+        r = await c.listen(m.chat.id, timeout=300)
+    except Exception:
+        await m.reply("⏰ Time out ho gaya.")
+        return None
+    if not r.text or r.text.strip().lower().startswith("/cancel"):
+        await m.reply("❌ Cancel ho gaya.")
+        return None
+    return r
+
+
+@Client.on_message(filters.command("setcaption") & filters.private & admin_f)
+async def setcaption(c, m):
+    r = await _ask_text(c, m, CAPTION_HELP)
+    if not r:
+        return
+    U()["caption"] = None if r.text.strip().lower() == "default" else r.text.html
+    db.dirty = True
+    await m.reply("✅ Caption set ho gaya.")
+
 
 @Client.on_message(filters.command("setrenameformat") & filters.private & admin_f)
 async def setrename(c, m):
     r = await _ask_text(c, m, RENAME_HELP)
     if not r:
         return
-    val = r.text.strip()
-    _set_rename(None if val.lower() == "default" else val)
-    if hasattr(db, "dirty"):
+    U()["rename"] = None if r.text.strip().lower() == "default" else r.text.strip()
+    db.dirty = True
+    await m.reply("✅ Rename format set ho gaya.")
+
+
+@Client.on_message(filters.command("uploader") & filters.private & admin_f)
+async def uploader_toggle(c, m):
+    cfg = U()
+    if len(m.command) > 1 and m.command[1].lower() in ("on", "off"):
+        cfg["on"] = m.command[1].lower() == "on"
         db.dirty = True
-    await _save(c)
-    await m.reply_text("✅ Rename format set ho gaya.")
+    await m.reply("🤖 Auto uploader: %s\nEpisodes saved: %d\n\n/uploader on | /uploader off" %
+                  ("ON ✅" if cfg["on"] else "OFF ⛔", len(cfg["eps"])))
 
-# ---------------- /addautothumb ----------------
+
 @Client.on_message(filters.command("addautothumb") & filters.private & admin_f)
-async def addautothumb_cmd(c, m):
-    BUSY[m.chat.id] = time.time() + 300
-    await m.reply_text("Thumbnail photo bhejo (ya /cancel).")
-    try:
-        photo_msg = await c.listen(m.chat.id, filters.photo, timeout=300)
-    except Exception:
-        BUSY.pop(m.chat.id, None)
-        await m.reply_text("Timeout: photo nahi mili.")
-        return
-
-    await m.reply_text("Ab us photo ke reply me episode ka naam likho:\n"
-                       "Naruto Shippuden Season 19 Episode 397(04) [480p] [@SenpaiAnimess]")
-    try:
-        txt_msg = await c.listen(m.chat.id, filters.text & ~filters.command([]), timeout=300)
-    except Exception:
-        BUSY.pop(m.chat.id, None)
-        await m.reply_text("Timeout: naam nahi mila.")
-        return
-
-    name = txt_msg.text.strip()
-    parsed = parse_episode_info(name)
-    key, _ = resolve_key(parsed)
-    if not key:
-        key = str(parsed["paren"] or parsed["abs"] or "")
-    if not key:
-        BUSY.pop(m.chat.id, None)
-        await m.reply_text("❌ Episode number samajh nahi aaya.")
-        return
-
-    # save photo in storage channel to get permanent file_id
-    sent = await c.send_photo(db.sid, photo_msg.photo.file_id,
-                              caption=f"Thumb {key} | {name}")
-    file_id = sent.photo.file_id
-
-    info = {
-        "title": parsed["title"] or DEFAULT_TITLE,
-        "season": parsed["season"],
-        "paren": parsed["paren"],
-        "thumb": file_id
-    }
-    set_entry(info, tpl=name, thumb=file_id)
-    await _save(c)
-    await refresh_post_photo(c, key)
-    BUSY.pop(m.chat.id, None)
-    await m.reply_text(f"✅ Thumb save ho gaya: {key}\nFile ID: {file_id[:24]}...")
-
-# ---------------- /addbulkthumbs ----------------
-@Client.on_message(filters.command("addbulkthumbs") & filters.private & admin_f)
-async def addbulkthumbs_cmd(c, m):
+async def addautothumb(c, m):
     BUSY[m.chat.id] = time.time() + 600
-    await m.reply_text("ZIP file bhejo jisme images ke naam episode format me hon.")
-    try:
-        doc_msg = await c.listen(m.chat.id, filters.document, timeout=600)
-    except Exception:
-        BUSY.pop(m.chat.id, None)
-        return
-    zpath = await c.download_media(doc_msg)
-    count = 0
-    try:
-        with zipfile.ZipFile(zpath, "r") as z:
-            for name in z.namelist():
-                if not name.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                    continue
-                base = os.path.splitext(os.path.basename(name))[0]
-                parsed = parse_episode_info(base)
-                key, _ = resolve_key(parsed)
-                if not key:
-                    key = str(parsed["paren"] or parsed["abs"] or "")
-                if not key:
-                    continue
-                data = z.read(name)
-                tmp_img = os.path.join(tempfile.gettempdir(), os.path.basename(name))
-                with open(tmp_img, "wb") as f:
-                    f.write(data)
-                sent = await c.send_photo(db.sid, tmp_img, caption=f"Thumb {key} | {base}")
-                file_id = sent.photo.file_id
-                set_entry({
-                    "title": parsed["title"] or DEFAULT_TITLE,
-                    "season": parsed["season"],
-                    "paren": parsed["paren"],
-                    "thumb": file_id
-                }, tpl=base, thumb=file_id)
-                await refresh_post_photo(c, key)
-                count += 1
-                try: os.remove(tmp_img)
-                except Exception: pass
-        await _save(c)
-        await m.reply_text(f"✅ {count} thumbs save ho gaye.")
-    except Exception as e:
-        await m.reply_text(f"❌ ZIP error: {e}")
-    finally:
-        BUSY.pop(m.chat.id, None)
-        try: os.remove(zpath)
-        except Exception: pass
+    await m.reply(
+        "🖼 Episode ka thumbnail (banner) photo bhejo.\n"
+        "Phir us <b>photo ke reply</b> me naam likho, jaise:\n\n"
+        "<code>Naruto Shippuden Season 19 Episode 395(02) [{Quality}] [@SenpaiAnimess]</code>\n\n"
+        "Bas, us episode ka thumb + naam database me save ho jayega. Ek ke baad dusre episode ke liye dobara /addautothumb.")
 
-# ---------------- pause/resume/cancel callback ----------------
-@Client.on_callback_query(filters.regex(r"^ul:(pause|resume|cancel)$"))
-async def ul_cb(c, q):
-    global ACTIVE
-    if q.from_user.id != ADMIN_ID:
-        return await q.answer("Sirf admin.", show_alert=True)
-    if not ACTIVE:
-        return await q.answer("Koi active job nahi.", show_alert=True)
+
+@Client.on_message(filters.command("addbulkthumbs") & filters.private & admin_f)
+async def bulk_thumbs(c, m):
+    await m.reply("🗂 Thumbnails ki ZIP bhejo.\nZip ke andar har image ka naam episode ke naam jaisa ho, e.g.\n"
+                  "Naruto Shippuden Season 18 Episode 380(08) [{Quality}] [@SenpaiAnimess].jpg\n\nCancel: /cancel")
+    try:
+        r = await c.listen(m.chat.id, timeout=300)
+    except Exception:
+        return await m.reply("⏰ Time out ho gaya.")
+    if not r.document or not (r.document.file_name or "").lower().endswith(".zip"):
+        return await m.reply("❌ ZIP file chahiye. Dobara /addbulkthumbs do.")
+    work = os.path.join(WORK, "bulk_%s" % m.id)
+    os.makedirs(work, exist_ok=True)
+    st = await m.reply("⏳ Zip download ho rahi hai...")
+    ok, bad = 0, []
+    try:
+        zpath = await c.download_media(r, file_name=os.path.join(work, "t.zip"))
+        from PIL import Image
+        with zipfile.ZipFile(zpath) as z:
+            names = [n for n in z.namelist() if not n.endswith("/") and "__MACOSX" not in n
+                     and n.lower().endswith((".jpg", ".jpeg", ".png", ".webp"))]
+            for n in names:
+                stem = os.path.splitext(os.path.basename(n))[0]
+                info = parse_info(stem)
+                if info["abs"] is None:
+                    bad.append(stem)
+                    continue
+                try:
+                    jpg = os.path.join(work, "i.jpg")
+                    im = Image.open(z.open(n)).convert("RGB")
+                    im.thumbnail((1280, 1280))
+                    im.save(jpg, "JPEG", quality=90)
+                    sent = await safe(c.send_photo, db.sid, jpg)
+                    if not sent:
+                        bad.append(stem)
+                        continue
+                    key = set_entry(info, tpl=fix_tpl(stem), thumb=sent.photo.file_id)
+                    await refresh_post_photo(c, key)
+                    ok += 1
+                except Exception as e:
+                    print("[BULK] failed", n, repr(e))
+                    bad.append(stem)
+        await db.save(c)
+        txt = "✅ %d thumbnails save ho gaye." % ok
+        if bad:
+            txt += "\n\n❌ Ye match nahi hue (naam me 'Episode <number>' hona chahiye):\n" + "\n".join(bad[:20])
+        await st.edit_text(txt)
+    except Exception as e:
+        await st.edit_text("❌ Error: %s" % e)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+
+
+@Client.on_message(filters.text & filters.reply & filters.private & admin_f & ~filters.regex(r"^/"), group=2)
+async def thumb_name(c, m):
+    r = m.reply_to_message
+    if not r or not r.photo:
+        return
+    info = parse_info(m.text)
+    if info["abs"] is None:
+        return await m.reply("⚠️ Naam me 'Episode <number>' hona chahiye.\nExample: Naruto Shippuden Season 19 Episode 395(02) [{Quality}] [@SenpaiAnimess]")
+    sent = await safe(c.send_photo, db.sid, r.photo.file_id)
+    if not sent:
+        return await m.reply("❌ Thumbnail database/storage channel pe save nahi ho paya, dobara try karo.")
+    key = set_entry(info, tpl=fix_tpl(m.text.strip()), thumb=sent.photo.file_id)
+    BUSY.pop(m.chat.id, None)
+    await db.save(c)
+    await m.reply("✅ Episode %s ka thumbnail (database channel pe stored) + naam save ho gaya." % key)
+    await refresh_post_photo(c, key)
+
+
+# ───────── Admin DM control panel: Pause / Resume / Cancel (live job) ─────────
+@Client.on_callback_query(filters.regex(r"^ul:(pause|resume|cancel)$") & admin_f)
+async def ul_ctrl(c, cq):
     tr = ACTIVE
-    act = q.data.split(":")[1]
-    if act == "pause":
+    if not tr:
+        return await cq.answer("Koi active job nahi hai.", show_alert=True)
+    action = cq.data.split(":")[1]
+    if action == "pause":
         tr.paused.clear()
-    elif act == "resume":
+        await cq.answer("⏸ Paused")
+    elif action == "resume":
         tr.paused.set()
-    elif act == "cancel":
+        await cq.answer("▶️ Resume")
+    else:
         tr.cancelled = True
         tr.paused.set()
+        await cq.answer("⛔ Cancel ho raha hai...")
     try:
-        await q.message.edit_reply_markup(tr.ctrl_markup())
-    except Exception:
-        pass
-    await q.answer("Done")
+        await cq.message.edit_reply_markup(ctrl_markup(tr))
+    except Exception as e:
+        if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+            print("[UPLOADER] ctrl button refresh failed:", repr(e))
 
-# helper stub agar set_entry repo me helpers/database se aata ho
-try:
-    from database import set_entry
-except Exception:
-    def set_entry(info, tpl=None, thumb=None):
-        entries = _entries()
-        parsed = parse_episode_info(tpl or info.get("title", ""))
-        key, _ = resolve_key(parsed)
-        key = key or str(parsed["paren"] or parsed["abs"] or "")
-        if not key:
-            return
-        ep = entries.setdefault(key, {})
-        ep.update({k: v for k, v in info.items() if v is not None})
-        if tpl:
-            ep["tpl"] = tpl
-        if thumb:
-            ep["thumb"] = thumb
-        return ep
+
+# ───────── Auto start (main.py edit nahi): db.load ke baad userbot chalu ─────────
+_orig_load = db.load
+
+
+async def _load_then_start(c):
+    await _orig_load(c)
+    asyncio.create_task(start_userbot(c))
+
+
+db.load = _load_then_start
