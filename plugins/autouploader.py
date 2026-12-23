@@ -25,7 +25,7 @@ SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # ja
 OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
 LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
-DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip().strip('"').strip("'") or "Naruto Shippuden"
+DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip()
 
 # trace.moe (episode pehchaan)
 TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()                 # optional, quota badhane ke liye
@@ -36,6 +36,7 @@ MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # is
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
 MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
 
+# database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
 
 WORK = os.path.abspath("downloads/autoup")
@@ -156,7 +157,7 @@ def render(tpl, vals):
     return re.sub(r"\{(\w+)\}", lambda m: str(vals.get(m.group(1).lower(), m.group(0))), tpl)
 
 
-# Mathematical Bold Unicode
+# Mathematical Bold Unicode — button labels isi font me jaate hain: 480p -> 𝟒𝟖𝟎𝐩, Join Main Channel -> 𝐉𝐨𝐢𝐧 𝐌𝐚𝐢𝐧 𝐂𝐡𝐚𝐧𝐧𝐞𝐥
 _BOLD = {}
 for _i in range(26):
     _BOLD[chr(ord("A") + _i)] = chr(0x1D400 + _i)
@@ -169,6 +170,9 @@ def bold(s):
     return "".join(_BOLD.get(ch, ch) for ch in s)
 
 
+# Telegram Bot API me inline button ka background color customize NAHI hota — har button client ke
+# theme-accent color me hi dikhta hai, chahe URL button ho ya callback. "blue"/"red" literally possible
+# nahi hai. Sabse paas wala equivalent: label ke aage color-indicator emoji — quality = 🔵, join = 🔴.
 _QLABEL = {"2160p": "4K"}
 
 
@@ -177,11 +181,10 @@ def qlabel(q):
 
 
 def build_rows(links):
-    """Blue/red symbols hataye — ab sirf bold label."""
     order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [[bold(qlabel(q)), links[q]] for q in order]
+    btns = [["🔵 " + bold(qlabel(q)), links[q]] for q in order]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    join = [bold(JOIN_TEXT), MAIN_LINK]
+    join = ["🔴 " + bold(JOIN_TEXT), MAIN_LINK]
     if rows and len(rows[-1]) == 1:
         rows[-1].append(join)
     else:
@@ -335,42 +338,19 @@ def to_mp4(src, dst):
     return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
 
 
-# ───────────────── trace.moe (guest mode fixed) ─────────────────
+# ───────────────── trace.moe ─────────────────
 def _trace_sync(jpg):
-    """Guest mode (no API key) me shared quota hota hai — 402/429 rate-limit common hai.
-    Isliye 3 attempts with exponential backoff (2s, 4s) karte hain. Agar phir bhi fail ho
-    to exception raise karta hai, jo caller process() me fallback (filename) par le jata hai."""
     headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
-    last_err = None
-    for attempt in range(3):
-        try:
-            with open(jpg, "rb") as f:
-                r = requests.post("https://api.trace.moe/search",
-                                  params={"anilistInfo": "1", "cutBorders": "1"},
-                                  files={"image": f}, headers=headers, timeout=60)
-        except Exception as e:
-            last_err = e
-            if attempt < 2:
-                time.sleep(2 ** attempt)
-                continue
-            raise RuntimeError("trace.moe network: %s" % e)
-        # Guest mode rate-limit / quota exhaust
-        if r.status_code in (402, 429):
-            wait = 2 ** (attempt + 1)
-            print("[TRACE] rate-limit %d (guest quota), retry in %ds (attempt %d/3)" % (r.status_code, wait, attempt + 1))
-            last_err = RuntimeError("trace.moe rate limit: %d" % r.status_code)
-            if attempt < 2:
-                time.sleep(wait)
-                continue
-            raise last_err
-        try:
-            d = r.json()
-        except Exception:
-            raise RuntimeError("trace.moe HTTP %s" % r.status_code)
-        if r.status_code != 200 or d.get("error"):
-            raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
-        return d.get("result") or []
-    raise last_err or RuntimeError("trace.moe failed")
+    with open(jpg, "rb") as f:
+        r = requests.post("https://api.trace.moe/search", params={"anilistInfo": "1", "cutBorders": "1"},
+                          files={"image": f}, headers=headers, timeout=60)
+    try:
+        d = r.json()
+    except Exception:
+        raise RuntimeError("trace.moe HTTP %s" % r.status_code)
+    if r.status_code != 200 or d.get("error"):
+        raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
+    return d.get("result") or []
 
 
 def _title_ok(a):
@@ -617,23 +597,16 @@ async def process(bot, user, msg):
             return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya. Source se fixed aayega to utha lunga." % (src_text[:60], quality))
 
         # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
-        # Guest mode (no API key) me trace.moe ka quota shared hota hai. Agar filename se
-        # episode already pata hai (pre_key), to trace.moe call skip karo — quota waste nahi hoga
-        # aur 429 rate-limit nahi lagega. Agar key set hai (paid), to hamesha verify karo.
-        if not TRACE_API_KEY and pre_key:
-            key = pre_key
-            print("[TRACE] guest mode + filename se episode %s known -> trace.moe skip" % key)
+        t_ep, sim, terr = await trace_episode(path, p["dur"], work)
+        if t_ep:
+            key = str(t_ep)
+            await notify(bot, "🔎 trace.moe: Episode %s (%d%% match)" % (key, round(sim * 100)))
+            if pre_key and pre_key != key:
+                await notify(bot, "⚠️ Naam se Episode %s lag raha tha par trace.moe Episode %s bol raha hai. trace.moe ka use kiya." % (pre_key, key))
         else:
-            t_ep, sim, terr = await trace_episode(path, p["dur"], work)
-            if t_ep:
-                key = str(t_ep)
-                await notify(bot, "🔎 trace.moe: Episode %s (%d%% match)" % (key, round(sim * 100)))
-                if pre_key and pre_key != key:
-                    await notify(bot, "⚠️ Naam se Episode %s lag raha tha par trace.moe Episode %s bol raha hai. trace.moe ka use kiya." % (pre_key, key))
-            else:
-                key = pre_key
-                if terr:
-                    await notify(bot, "⚠️ %s%s" % (terr, (" → naam se kaam chala raha hoon (Episode %s)" % key) if key else ""))
+            key = pre_key
+            if terr:
+                await notify(bot, "⚠️ %s%s" % (terr, (" → naam se kaam chala raha hoon (Episode %s)" % key) if key else ""))
         if key is None:
             return await notify(bot, "⚠️ Episode pehchana nahi gaya, skip kiya:\n%s" % (src_text[:200] or "(no caption)"))
 
@@ -712,7 +685,7 @@ async def process(bot, user, msg):
         await notify(bot, "⬆️ Upload: %s" % name)
         cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
         sent = await bot.send_video(db.sid, final, caption=cap_file, file_name=name,
-                                    thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,
+                                    thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip — Telegram apna default laga lega; POST photo (neeche) alag hai aur hamesha banti hai
                                     duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                                     progress=tr.on_upload)
         if sent is None:   # admin ne Cancel dabaya upload ke dauran
