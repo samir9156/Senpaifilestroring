@@ -170,11 +170,21 @@ def bold(s):
     return "".join(_BOLD.get(ch, ch) for ch in s)
 
 
+# Telegram Bot API me inline button ka background color customize NAHI hota — har button client ke
+# theme-accent color me hi dikhta hai, chahe URL button ho ya callback. "blue"/"red" literally possible
+# nahi hai. Sabse paas wala equivalent: label ke aage color-indicator emoji — quality = 🔵, join = 🔴.
+_QLABEL = {"2160p": "4K"}
+
+
+def qlabel(q):
+    return _QLABEL.get(q, q)
+
+
 def build_rows(links):
     order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [[bold(q), links[q]] for q in order]
+    btns = [["🔵 " + bold(qlabel(q)), links[q]] for q in order]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    join = [bold(JOIN_TEXT), MAIN_LINK]
+    join = ["🔴 " + bold(JOIN_TEXT), MAIN_LINK]
     if rows and len(rows[-1]) == 1:
         rows[-1].append(join)
     else:
@@ -225,7 +235,8 @@ def vals_for(entry, key, quality="", qualities=""):
 
 def post_text(entry, key, status=None):
     order = sorted(entry["links"], key=lambda q: int(q[:-1]))
-    vals = vals_for(entry, key, order[-1] if order else "", ", ".join(order) or "Coming soon")
+    vals = vals_for(entry, key, qlabel(order[-1]) if order else "",
+                     ", ".join(qlabel(q) for q in order) or "Coming soon")
     cap = render(U().get("caption") or DEFAULT_CAPTION, vals)
     if status:
         cap += "\n\n" + status
@@ -248,14 +259,22 @@ def bar(pct, n=10):
     return "▰" * f + "▱" * (n - f)
 
 
-def status_line(quality, pct, start, phase="download", mbps=0.0):
+def fmt_size(n):
+    for unit in ("B", "KB", "MB", "GB"):
+        if n < 1024 or unit == "GB":
+            return "%.1f %s" % (n, unit)
+        n /= 1024.0
+
+
+def status_line(quality, pct, start, phase="download", mbps=0.0, cur_bytes=0, tot_bytes=0):
     pct = max(0, min(100, pct))
     el = time.time() - start
     eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
-    verb = "download" if phase == "download" else "upload"
+    verb = "Server se download" if phase == "download" else "Channel pe upload"
     spd = (" • 🚀 %.1f Mbps" % mbps) if mbps > 0 else ""
-    return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s" % (quality or "Naya quality", verb, bar(pct),
-                                                                    int(pct), spd, eta)
+    size = (" • 📦 %s / %s" % (fmt_size(cur_bytes), fmt_size(tot_bytes))) if tot_bytes else ""
+    return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s%s" % (quality or "Naya quality", verb, bar(pct),
+                                                                      int(pct), size, spd, eta)
 
 
 # ───────────────── ffmpeg ─────────────────
@@ -440,7 +459,7 @@ class Tracker:
         except Exception as e:
             print("[UPLOADER] ctrl msg failed:", repr(e))
 
-    async def _push(self, pct, phase, cur_bytes):
+    async def _push(self, pct, phase, cur_bytes, tot_bytes):
         try:
             now = time.time()
             if now - self.last < PROGRESS_EVERY:
@@ -454,7 +473,7 @@ class Tracker:
                     mbps = (cur_bytes - pb) * 8 / dt / 1_000_000   # bytes -> megabits/sec
             self._prev[phase] = (cur_bytes, now)
             self.last = now
-            line = status_line(self.quality, pct, self.start, phase, mbps)
+            line = status_line(self.quality, pct, self.start, phase, mbps, cur_bytes, tot_bytes)
             entry = U()["eps"].get(self.key) if self.key else None
             if entry and entry.get("post"):
                 self.touched.add(self.key)
@@ -480,12 +499,12 @@ class Tracker:
     async def on_download(self, cur, tot):
         await self._gate()
         if tot:
-            await self._push(cur * 50 / tot, "download", cur)
+            await self._push(cur * 50 / tot, "download", cur, tot)
 
     async def on_upload(self, cur, tot):
         await self._gate()
         if tot:
-            await self._push(50 + cur * 50 / tot, "upload", cur)
+            await self._push(50 + cur * 50 / tot, "upload", cur, tot)
 
     async def clear(self):
         """Progress line hata do (auto-delete) aur post ko final buttons ke saath chhod do."""
