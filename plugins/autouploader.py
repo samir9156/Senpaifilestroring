@@ -19,15 +19,14 @@ from database import db
 from helpers import admin_f, new_token, buttons_markup, safe, BUSY
 from plugins.rename_upload import _make_thumb
 
-# ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
-SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session
-SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # jahan se episodes uthane hain
-OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
+# ───────── Settings (sirf env se) ─────────
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
+SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))
+OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
-LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
-DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip()
+LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))
+DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip().strip('"').strip("'") or "Naruto Shippuden"
 
-# trace.moe (optional — key empty ho to guest mode, primary identification filename/alias se hoti hai)
 TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()
 TRACE_MIN_SIM = float(os.environ.get("TRACE_MIN_SIM", "0.88"))
 TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()
@@ -36,7 +35,6 @@ MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))
 MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))
 
-# database.json me "uploader" ka data save/load ho
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
 
 WORK = os.path.abspath("downloads/autoup")
@@ -72,7 +70,6 @@ def U():
 
 # ───────────────── pure helpers ─────────────────
 def parse_info(text):
-    """Episode info nikalta hai: title, season, abs (Episode 380), ep (in-season, bracket wala (08))."""
     t = text or ""
     season = ep = paren = None
     m = re.search(r"season\s*[:\-]?\s*(\d+)", t, re.I) or re.search(r"\bs(\d{1,2})\s*e\d", t, re.I)
@@ -102,6 +99,14 @@ def parse_source(text):
         info["paren"] = int(m.group(2))
         info["abs"] = None
     return info
+
+
+def anime_ok(text):
+    """Naruto Shippuden / TRACE_MATCH wala text compulsory."""
+    tl = (text or "").lower()
+    if TRACE_MATCH and TRACE_MATCH in tl:
+        return True
+    return ("naruto" in tl and "shippuden" in tl)
 
 
 def alias_keys(info):
@@ -135,38 +140,6 @@ def pre_resolve(info):
     if info["abs"] is not None:
         return lookup_key(info)
     return None
-
-
-def anime_ok(text):
-    """Naruto Shippuden check compulsory."""
-    tl = (text or "").lower()
-    if TRACE_MATCH and TRACE_MATCH in tl:
-        return True
-    return ("naruto" in tl and "shippuden" in tl)
-
-
-def has_hindi_audio(p, text=""):
-    """Hindi audio stream tag ya filename/caption me Hindi/Multi Audio hona chahiye."""
-    audios = p.get("audios") or []
-    if not audios:
-        return False, None
-    for i, s in enumerate(audios):
-        tags = s.get("tags") or {}
-        lang = str(tags.get("language", "")).lower()
-        title = str(tags.get("title", "")).lower()
-        if lang in ("hin", "hi") or "hindi" in title:
-            return True, "0:a:%d" % i
-    tl = (text or "").lower()
-    if ("hindi" in tl) or ("multi audio" in tl) or ("multi-audio" in tl):
-        for i, s in enumerate(audios):
-            tags = s.get("tags") or {}
-            lang = str(tags.get("language", "")).lower()
-            title = str(tags.get("title", "")).lower()
-            if lang in ("jpn", "japanese", "eng", "english") or "japan" in title or "english" in title:
-                continue
-            return True, "0:a:%d" % i
-        return True, "0:a:0"
-    return False, None
 
 
 def q_from_size(h, w=0):
@@ -292,7 +265,7 @@ def fmt_size(n):
 
 
 def status_line(quality, pct, start, phase="download", mbs=0.0, cur_bytes=0, tot_bytes=0):
-    """Speed ab MB/s me (Mbps nahi)."""
+    """Speed MB/s me (Mbps nahi)."""
     pct = max(0, min(100, pct))
     el = time.time() - start
     eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
@@ -314,6 +287,30 @@ def probe(path):
     dur = float(d.get("format", {}).get("duration") or v.get("duration") or 0)
     return {"w": int(v.get("width") or 0), "h": int(v.get("height") or 0), "dur": dur,
             "audio": bool(audios), "audios": audios}
+
+
+def has_hindi_audio(p, text=""):
+    """Hindi audio compulsory. Tag (hin/hi/Hindi) ya filename/caption me Hindi/Multi Audio."""
+    audios = p.get("audios") or []
+    if not audios:
+        return False, None
+    for i, s in enumerate(audios):
+        tags = s.get("tags") or {}
+        lang = str(tags.get("language", "")).lower()
+        title = str(tags.get("title", "")).lower()
+        if lang in ("hin", "hi") or "hindi" in title or "hin" in title:
+            return True, "0:a:%d" % i
+    tl = (text or "").lower()
+    if any(k in tl for k in ("hindi", "multi audio", "multi-audio", "dual audio")):
+        for i, s in enumerate(audios):
+            tags = s.get("tags") or {}
+            lang = str(tags.get("language", "")).lower()
+            title = str(tags.get("title", "")).lower()
+            if lang in ("jpn", "japanese", "eng", "english") or "japan" in title or "english" in title:
+                continue
+            return True, "0:a:%d" % i
+        return True, "0:a:0"
+    return False, None
 
 
 def is_silent(path, dur):
@@ -361,7 +358,7 @@ def to_mp4(src, dst):
     return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
 
 
-# ───────────────── trace.moe (optional guest fallback) ─────────────────
+# ───────────────── trace.moe ─────────────────
 def _trace_sync(jpg):
     headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
     with open(jpg, "rb") as f:
@@ -486,7 +483,7 @@ class Tracker:
                 pb, pt = prev
                 dt = now - pt
                 if dt > 0:
-                    mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # bytes -> MB/s
+                    mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # MB/s
             self._prev[phase] = (cur_bytes, now)
             self.last = now
             line = status_line(self.quality, pct, self.start, phase, mbs, cur_bytes, tot_bytes)
@@ -576,8 +573,9 @@ async def process(bot, user, msg):
 
     src_text = " ".join(x for x in (msg.caption, fname) if x)
 
-    # Anime check compulsory (Naruto Shippuden)
+    # Anime check compulsory — bina Naruto Shippuden download hi mat karo
     if not anime_ok(src_text):
+        print("[UPLOADER] non-anime skip:", src_text[:100])
         return
 
     info = parse_source(src_text)
@@ -607,24 +605,39 @@ async def process(bot, user, msg):
         tr.quality = quality
         if p["dur"] and p["dur"] < MIN_EP_SECONDS:
             return await notify(bot, "ℹ️ Video chhota hai (%s), episode nahi lagta, skip kiya." % fmt_time(p["dur"]))
+        if not p["audio"]:
+            return await notify(bot, "🔇 %s me audio hai hi nahi, skip kiya." % (src_text[:60] or "Video"))
 
-        # Hindi Audio check compulsory
-        hindi_ok, audio_idx = await asyncio.to_thread(has_hindi_audio, p, src_text)
+        # Hindi audio check compulsory
+        hindi_ok, _audio_idx = await asyncio.to_thread(has_hindi_audio, p, src_text)
         if not hindi_ok:
             return await notify(bot, "🔇 %s me Hindi audio nahi mila, skip kiya." % (src_text[:60] or "Video"))
 
-        if not p["audio"] or await asyncio.to_thread(is_silent, path, p["dur"]):
-            return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya." % (src_text[:60], quality))
+        if await asyncio.to_thread(is_silent, path, p["dur"]):
+            return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya. Source se fixed aayega to utha lunga." % (src_text[:60], quality))
 
-        # Episode pehchaan: filename/alias primary, trace.moe sirf fallback
+        # Episode pehchaan
+        # - TRACE_API_KEY set hai (paid): hamesha verify (wrong filename bhi pakad lega)
+        # - empty (guest): sirf tab call jab filename se episode resolve nahi hua (quota bachao)
         key = pre_key
-        if not key:
+        if TRACE_API_KEY:
             t_ep, sim, terr = await trace_episode(path, p["dur"], work)
             if t_ep:
+                if pre_key and pre_key != str(t_ep):
+                    await notify(bot, "⚠️ Naam se Episode %s lag raha tha par trace.moe Episode %s bol raha hai. trace.moe ka use kiya." % (pre_key, t_ep))
                 key = str(t_ep)
                 await notify(bot, "🔎 trace.moe: Episode %s (%d%% match)" % (key, round(sim * 100)))
-            elif terr:
-                await notify(bot, "⚠️ %s" % terr)
+            else:
+                if terr:
+                    await notify(bot, "⚠️ %s%s" % (terr, (" → naam se kaam chala raha hoon (Episode %s)" % key) if key else ""))
+        else:
+            if not key:
+                t_ep, sim, terr = await trace_episode(path, p["dur"], work)
+                if t_ep:
+                    key = str(t_ep)
+                    await notify(bot, "🔎 trace.moe (guest): Episode %s (%d%% match)" % (key, round(sim * 100)))
+                elif terr:
+                    await notify(bot, "⚠️ %s" % terr)
         if key is None:
             return await notify(bot, "⚠️ Episode pehchana nahi gaya, skip kiya:\n%s" % (src_text[:200] or "(no caption)"))
 
@@ -744,7 +757,17 @@ async def start_userbot(bot):
     try:
         user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING,
                       in_memory=True, max_concurrent_transmissions=MAX_PAR)
-        await user.start()
+        attempt = 0
+        while True:
+            try:
+                await user.start()
+                break
+            except FloodWait as e:
+                attempt += 1
+                wait_s = int(e.value) + 5
+                print("[FLOODWAIT] userbot: Telegram ne %ds wait bola (attempt %d). Sleeping..."
+                      % (wait_s, attempt), flush=True)
+                await asyncio.sleep(wait_s)
         async for _ in user.get_dialogs():
             pass
     except Exception as e:
@@ -891,7 +914,6 @@ async def thumb_name(c, m):
     await refresh_post_photo(c, key)
 
 
-# ───────── Admin DM control panel: Pause / Resume / Cancel (live job) ─────────
 @Client.on_callback_query(filters.regex(r"^ul:(pause|resume|cancel)$") & admin_f)
 async def ul_ctrl(c, cq):
     tr = ACTIVE
@@ -915,7 +937,6 @@ async def ul_ctrl(c, cq):
             print("[UPLOADER] ctrl button refresh failed:", repr(e))
 
 
-# ───────── Auto start (main.py edit nahi): db.load ke baad userbot chalu ─────────
 _orig_load = db.load
 
 
