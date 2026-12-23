@@ -16,7 +16,7 @@ from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboard
 import database
 from config import API_ID, API_HASH, ADMIN_ID
 from database import db
-from helpers import admin_f, new_token, buttons_markup, safe, BUSY
+from helpers import admin_f, new_token, safe, BUSY
 from plugins.rename_upload import _make_thumb
 
 # ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
@@ -170,9 +170,8 @@ def bold(s):
     return "".join(_BOLD.get(ch, ch) for ch in s)
 
 
-# Telegram Bot API me inline button ka background color customize NAHI hota — har button client ke
-# theme-accent color me hi dikhta hai, chahe URL button ho ya callback. "blue"/"red" literally possible
-# nahi hai. Sabse paas wala equivalent: label ke aage color-indicator emoji — quality = 🔵, join = 🔴.
+# Telegram URL buttons ka background Telegram client/theme control karta hai.
+# Labels me extra color-indicator emojis nahi lagaye jaate.
 _QLABEL = {"2160p": "4K"}
 
 
@@ -181,15 +180,21 @@ def qlabel(q):
 
 
 def build_rows(links):
-    order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [["🔵 " + bold(qlabel(q)), links[q]] for q in order]
-    rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    join = ["🔴 " + bold(JOIN_TEXT), MAIN_LINK]
+    # Quality buttons numeric order me, maximum 3 per row.
+    order = sorted(links, key=lambda q: int(re.search(r"\\d+", q).group()))
+    buttons = [
+        InlineKeyboardButton(bold(qlabel(q)), url=links[q])
+        for q in order
+    ]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+
+    join = InlineKeyboardButton(bold("Join Main Channel"), url=MAIN_LINK)
     if rows and len(rows[-1]) == 1:
         rows[-1].append(join)
     else:
         rows.append([join])
-    return rows, order
+
+    return InlineKeyboardMarkup(rows), order
 
 
 def safe_name(s):
@@ -244,7 +249,7 @@ def post_text(entry, key, status=None):
 
 
 def post_markup(entry):
-    return buttons_markup(build_rows(entry["links"])[0])
+    return build_rows(entry["links"])[0]
 
 
 def fmt_time(sec):
@@ -340,31 +345,65 @@ def to_mp4(src, dst):
 
 # ───────────────── trace.moe ─────────────────
 def _trace_sync(jpg):
-    headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
+    # trace.moe documented binary upload: raw JPEG body + Content-Type.
+    # anilistID se search Naruto Shippuden tak restrict hoti hai; anilistInfo
+    # response me title/id deta hai jisse result verify kiya ja sake.
+    headers = {"Content-Type": "image/jpeg"}
+    if TRACE_API_KEY:
+        headers["x-trace-key"] = TRACE_API_KEY
+
+    params = {
+        "anilistID": str(TRACE_ANILIST_ID),
+        "anilistInfo": "1",
+        "cutBorders": "1",
+    }
     with open(jpg, "rb") as f:
-        r = requests.post("https://api.trace.moe/search", params={"anilistInfo": "1", "cutBorders": "1"},
-                          files={"image": f}, headers=headers, timeout=60)
+        r = requests.post(
+            "https://api.trace.moe/search",
+            params=params,
+            data=f,
+            headers=headers,
+            timeout=60,
+        )
+
     try:
-        d = r.json()
+        data = r.json()
     except Exception:
-        raise RuntimeError("trace.moe HTTP %s" % r.status_code)
-    if r.status_code != 200 or d.get("error"):
-        raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
-    return d.get("result") or []
+        raise RuntimeError("trace.moe HTTP %s: invalid JSON response" % r.status_code)
+
+    if r.status_code != 200 or data.get("error"):
+        raise RuntimeError("trace.moe: %s" % (data.get("error") or r.status_code))
+    return data.get("result") or []
 
 
-def _title_ok(a):
-    if isinstance(a, dict):
-        names = " ".join(str(v) for v in (a.get("title") or {}).values() if v)
-        names += " " + " ".join(str(x) for x in (a.get("synonyms") or []))
+def _title_ok(anilist):
+    if isinstance(anilist, dict):
+        # AniList ID is the reliable check; title matching is a fallback.
+        anime_id = anilist.get("id")
+        if anime_id is not None:
+            try:
+                return int(anime_id) == TRACE_ANILIST_ID
+            except (TypeError, ValueError):
+                pass
+
+        title_data = anilist.get("title") or {}
+        names = " ".join(str(v) for v in title_data.values() if v)
+        names += " " + " ".join(str(x) for x in (anilist.get("synonyms") or []) if x)
         return TRACE_MATCH in names.lower()
-    return a == TRACE_ANILIST_ID
 
-
-def _ep_int(v):
     try:
-        return int(v)
-    except Exception:
+        return int(anilist) == TRACE_ANILIST_ID
+    except (TypeError, ValueError):
+        return False
+
+
+def _ep_int(value):
+    if value is None or isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+        return int(number) if number.is_integer() and number > 0 else None
+    except (TypeError, ValueError):
         return None
 
 
@@ -381,10 +420,22 @@ async def trace_episode(path, dur, work):
             res = await asyncio.to_thread(_trace_sync, jpg)
         except Exception as e:
             return None, None, str(e)
-        for r in res:
-            ep = _ep_int(r.get("episode"))
-            sim = float(r.get("similarity") or 0)
-            if ep and sim >= TRACE_MIN_SIM and _title_ok(r.get("anilist")):
+        for result in res:
+            # episode null ho sakta hai; single-episode result me episode_start
+            # aur episode_end same hon to unse safe fallback milta hai.
+            ep = _ep_int(result.get("episode"))
+            if ep is None:
+                ep_start = _ep_int(result.get("episode_start"))
+                ep_end = _ep_int(result.get("episode_end"))
+                if ep_start is not None and ep_start == ep_end:
+                    ep = ep_start
+
+            try:
+                sim = float(result.get("similarity") or 0)
+            except (TypeError, ValueError):
+                sim = 0.0
+
+            if ep and sim >= TRACE_MIN_SIM and _title_ok(result.get("anilist")):
                 return ep, sim, None
         err = "trace.moe se pakka match nahi mila"
     return None, None, err
@@ -574,6 +625,8 @@ async def process(bot, user, msg):
     # naam se episode pata hai aur ye quality pehle se post me hai -> download hi mat karo
     e0 = cfg["eps"].get(pre_key) if pre_key else None
     if e0 and tr.quality and tr.quality in e0["links"]:
+        if ACTIVE is tr:
+            ACTIVE = None
         return
     tr.key = pre_key
 
