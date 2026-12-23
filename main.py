@@ -6,7 +6,6 @@ asyncio.set_event_loop(loop)
 
 import pyromod.listen  # noqa: F401  (patches Client.listen)
 from pyrogram import Client, idle
-from pyrogram.errors import FloodWait
 from config import API_ID, API_HASH, BOT_TOKEN, ADMIN_ID, STORAGE
 from database import db
 from autodetect import poll
@@ -14,23 +13,6 @@ from helpers import set_menu
 from scheduler import delete_loop
 
 MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))   # upload/download parallel connections (speed)
-
-
-async def start_client_resilient(client, label):
-    """FloodWait par ruk ke retry karo.
-    Railway restart loop me Telegram 420 FLOOD_WAIT deta hai (auth.ImportBotAuthorization),
-    isliye bina retry ke poora bot crash hota rehta tha."""
-    attempt = 0
-    while True:
-        try:
-            await client.start()
-            return True
-        except FloodWait as e:
-            attempt += 1
-            wait_s = int(e.value) + 5
-            print("[FLOODWAIT] %s: Telegram ne %ds wait bola (attempt %d). Sleeping..."
-                  % (label, wait_s, attempt), flush=True)
-            await asyncio.sleep(wait_s)
 
 
 async def load_storage(app):
@@ -64,9 +46,14 @@ async def main():
     app = Client("filestore", api_id=API_ID, api_hash=API_HASH, bot_token=BOT_TOKEN,
                  plugins=dict(root="plugins"), in_memory=True,
                  max_concurrent_transmissions=MAX_PAR)   # upload fast — parallel parts (bot.send_video etc.)
-    await start_client_resilient(app, "bot")
+    await app.start()
     print("✅ Bot started as @%s" % app.me.username)
     try:
+        # in_memory=True hone ki wajah se har restart par peer-cache khali hota hai. OUTPUT_CHANNEL
+        # (autouploader) pe sirf bot SEND/EDIT karta hai, kabhi receive nahi — isliye wahan ka peer
+        # khud-ba-khud cache nahi hota jab tak koi fresh update na aaye, aur edit_message "Peer id
+        # invalid" se fail hota hai. get_dialogs() bot ke saare member/admin channels ek baar me
+        # cache kar deta hai (userbot side me yahi trick SOURCE_CHANNEL ke liye already lagi hai).
         async for _ in app.get_dialogs():
             pass
         print("[PEER] bot ke dialogs cache ho gaye (OUTPUT_CHANNEL etc.)")
@@ -77,6 +64,7 @@ async def main():
         print("Check: bot us channel me ADMIN hai (post/pin/delete) aur STORAGE_CHANNEL_INPUT sahi ID hai.")
         await app.stop()
         return
+    # channel private karne ke baad bhi restart par resolve ho, iske liye ID + access hash admin ko bhej do (ek baar)
     if not os.environ.get("STORAGE_ACCESS_HASH"):
         try:
             ah = getattr((await app.resolve_peer(db.sid)), "access_hash", None)
