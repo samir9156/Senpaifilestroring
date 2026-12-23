@@ -19,26 +19,27 @@ from database import db
 from helpers import admin_f, new_token, buttons_markup, safe, BUSY
 from plugins.rename_upload import _make_thumb
 
-# ───────── Settings (sirf env se) ─────────
-SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()
-SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))
-OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))
+# ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session
+SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # jahan se episodes uthane hain
+OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
-LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))
+LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
 DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip().strip('"').strip("'") or "Naruto Shippuden"
 
-TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()
-TRACE_MIN_SIM = float(os.environ.get("TRACE_MIN_SIM", "0.88"))
-TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()
-TRACE_ANILIST_ID = int(os.environ.get("TRACE_ANILIST_ID", "1735"))
-MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))
-PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))
-MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))
+# trace.moe (episode pehchaan)
+TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()                 # optional, quota badhane ke liye
+TRACE_MIN_SIM = float(os.environ.get("TRACE_MIN_SIM", "0.88"))              # isse kam similarity par bharosa nahi
+TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()       # anime title me ye text hona chahiye
+TRACE_ANILIST_ID = int(os.environ.get("TRACE_ANILIST_ID", "1735"))          # Naruto Shippuden (anilist)
+MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # isse chhote video episode nahi maane jate
+PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
+MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
 
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
 
 WORK = os.path.abspath("downloads/autoup")
-JOIN_TEXT = "Join Main Channel"
+JOIN_TEXT = "💫 Join Main Channel 💫"
 
 DEFAULT_RENAME = "{title} Season {season} Episode {epfull} [{quality}] [@SenpaiAnimess]"
 DEFAULT_CAPTION = (
@@ -70,6 +71,7 @@ def U():
 
 # ───────────────── pure helpers ─────────────────
 def parse_info(text):
+    """Episode info nikalta hai: title, season, abs (Episode 380), ep (in-season, bracket wala (08))."""
     t = text or ""
     season = ep = paren = None
     m = re.search(r"season\s*[:\-]?\s*(\d+)", t, re.I) or re.search(r"\bs(\d{1,2})\s*e\d", t, re.I)
@@ -91,6 +93,8 @@ def parse_info(text):
 
 
 def parse_source(text):
+    """Source post ka naam. 'S19E02' wale naam me 02 season ke andar ka number hai (absolute nahi),
+    isliye wahan abs=None aur paren=02 rakhte hain; absolute number alias ya trace.moe se aayega."""
     info = parse_info(text)
     t = text or ""
     m = re.search(r"\bs(\d{1,2})\s*e(\d{1,4})\b", t, re.I)
@@ -101,14 +105,6 @@ def parse_source(text):
     return info
 
 
-def anime_ok(text):
-    """Naruto Shippuden / TRACE_MATCH wala text compulsory."""
-    tl = (text or "").lower()
-    if TRACE_MATCH and TRACE_MATCH in tl:
-        return True
-    return ("naruto" in tl and "shippuden" in tl)
-
-
 def alias_keys(info):
     ks = []
     if info["season"] and info["paren"]:
@@ -117,6 +113,7 @@ def alias_keys(info):
 
 
 def lookup_key(info):
+    """Source ke post se hamare episode ka canonical key (abs number wale naam ke liye)."""
     cfg = U()
     cands = []
     if info["season"] and info["abs"] is not None:
@@ -132,6 +129,7 @@ def lookup_key(info):
 
 
 def pre_resolve(info):
+    """Download se pehle sirf naam se andaza (alias / abs). None = pata nahi."""
     cfg = U()
     if info["season"] and info["paren"]:
         k = cfg["alias"].get("s%de%d" % (info["season"], info["paren"]))
@@ -179,9 +177,9 @@ def qlabel(q):
 
 
 def build_rows(links):
-    """Blue/red symbols hataye — ab sirf bold '480p - Link' aur 'Join Main Channel'."""
+    """Blue/red symbols hataye — ab sirf bold label."""
     order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [[bold(qlabel(q)) + " - " + bold("Link"), links[q]] for q in order]
+    btns = [[bold(qlabel(q)), links[q]] for q in order]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
     join = [bold(JOIN_TEXT), MAIN_LINK]
     if rows and len(rows[-1]) == 1:
@@ -213,6 +211,7 @@ def set_entry(info, tpl=None, thumb=None):
 
 
 def fix_tpl(tpl):
+    """Template me {Quality} hona zaroori hai."""
     if "{quality}" in tpl.lower():
         return tpl
     t2 = re.sub(r"\[\s*\d{3,4}p\s*\]", "[{Quality}]", tpl, flags=re.I)
@@ -264,13 +263,12 @@ def fmt_size(n):
         n /= 1024.0
 
 
-def status_line(quality, pct, start, phase="download", mbs=0.0, cur_bytes=0, tot_bytes=0):
-    """Speed MB/s me (Mbps nahi)."""
+def status_line(quality, pct, start, phase="download", mbps=0.0, cur_bytes=0, tot_bytes=0):
     pct = max(0, min(100, pct))
     el = time.time() - start
     eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
     verb = "Server se download" if phase == "download" else "Channel pe upload"
-    spd = (" • 🚀 %.2f MB/s" % mbs) if mbs > 0 else ""
+    spd = (" • 🚀 %.1f Mbps" % mbps) if mbps > 0 else ""
     size = (" • 📦 %s / %s" % (fmt_size(cur_bytes), fmt_size(tot_bytes))) if tot_bytes else ""
     return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s%s" % (quality or "Naya quality", verb, bar(pct),
                                                                       int(pct), size, spd, eta)
@@ -283,34 +281,9 @@ def probe(path):
     d = json.loads(r.stdout or "{}")
     streams = d.get("streams", [])
     v = next((s for s in streams if s.get("codec_type") == "video"), {})
-    audios = [s for s in streams if s.get("codec_type") == "audio"]
     dur = float(d.get("format", {}).get("duration") or v.get("duration") or 0)
     return {"w": int(v.get("width") or 0), "h": int(v.get("height") or 0), "dur": dur,
-            "audio": bool(audios), "audios": audios}
-
-
-def has_hindi_audio(p, text=""):
-    """Hindi audio compulsory. Tag (hin/hi/Hindi) ya filename/caption me Hindi/Multi Audio."""
-    audios = p.get("audios") or []
-    if not audios:
-        return False, None
-    for i, s in enumerate(audios):
-        tags = s.get("tags") or {}
-        lang = str(tags.get("language", "")).lower()
-        title = str(tags.get("title", "")).lower()
-        if lang in ("hin", "hi") or "hindi" in title or "hin" in title:
-            return True, "0:a:%d" % i
-    tl = (text or "").lower()
-    if any(k in tl for k in ("hindi", "multi audio", "multi-audio", "dual audio")):
-        for i, s in enumerate(audios):
-            tags = s.get("tags") or {}
-            lang = str(tags.get("language", "")).lower()
-            title = str(tags.get("title", "")).lower()
-            if lang in ("jpn", "japanese", "eng", "english") or "japan" in title or "english" in title:
-                continue
-            return True, "0:a:%d" % i
-        return True, "0:a:0"
-    return False, None
+            "audio": any(s.get("codec_type") == "audio" for s in streams)}
 
 
 def is_silent(path, dur):
@@ -330,10 +303,12 @@ def grab_frame(path, out, dur):
 
 
 def make_placeholder(out, title, key):
+    """Koi thumb na ho aur frame bhi na nikle (corrupt/odd video) tab bhi post COMPULSORY banta hai —
+    iske liye local banner generate karta hai, bina kisi network/API ke."""
     from PIL import Image, ImageDraw, ImageFont
     im = Image.new("RGB", (1280, 720), (16, 16, 22))
     d = ImageDraw.Draw(im)
-    for y in range(720):
+    for y in range(720):   # halka gradient, taaki flat-black na dikhe
         d.line([(0, y), (1280, y)], fill=(16 + y // 24, 16, 22 + y // 18))
     try:
         f1 = ImageFont.truetype("DejaVuSans-Bold.ttf", 72)
@@ -347,30 +322,55 @@ def make_placeholder(out, title, key):
 
 
 def grab_frame_at(path, out, sec):
+    """trace.moe ke liye chhota (640px) frame, sec par."""
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, sec)), "-i", path,
                     "-frames:v", "1", "-vf", "scale=640:-2", "-q:v", "3", out], capture_output=True)
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
 def to_mp4(src, dst):
+    """mkv -> mp4 (sirf copy, quality same). Fail ho to False, tab mkv hi use hota hai."""
     r = subprocess.run(["ffmpeg", "-y", "-v", "error", "-i", src, "-map", "0:v:0", "-map", "0:a", "-sn",
                         "-c", "copy", "-movflags", "+faststart", dst], capture_output=True, text=True)
     return r.returncode == 0 and os.path.exists(dst) and os.path.getsize(dst) > 0
 
 
-# ───────────────── trace.moe ─────────────────
+# ───────────────── trace.moe (guest mode fixed) ─────────────────
 def _trace_sync(jpg):
+    """Guest mode (no API key) me shared quota hota hai — 402/429 rate-limit common hai.
+    Isliye 3 attempts with exponential backoff (2s, 4s) karte hain. Agar phir bhi fail ho
+    to exception raise karta hai, jo caller process() me fallback (filename) par le jata hai."""
     headers = {"x-trace-key": TRACE_API_KEY} if TRACE_API_KEY else {}
-    with open(jpg, "rb") as f:
-        r = requests.post("https://api.trace.moe/search", params={"anilistInfo": "1", "cutBorders": "1"},
-                          files={"image": f}, headers=headers, timeout=60)
-    try:
-        d = r.json()
-    except Exception:
-        raise RuntimeError("trace.moe HTTP %s" % r.status_code)
-    if r.status_code != 200 or d.get("error"):
-        raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
-    return d.get("result") or []
+    last_err = None
+    for attempt in range(3):
+        try:
+            with open(jpg, "rb") as f:
+                r = requests.post("https://api.trace.moe/search",
+                                  params={"anilistInfo": "1", "cutBorders": "1"},
+                                  files={"image": f}, headers=headers, timeout=60)
+        except Exception as e:
+            last_err = e
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+                continue
+            raise RuntimeError("trace.moe network: %s" % e)
+        # Guest mode rate-limit / quota exhaust
+        if r.status_code in (402, 429):
+            wait = 2 ** (attempt + 1)
+            print("[TRACE] rate-limit %d (guest quota), retry in %ds (attempt %d/3)" % (r.status_code, wait, attempt + 1))
+            last_err = RuntimeError("trace.moe rate limit: %d" % r.status_code)
+            if attempt < 2:
+                time.sleep(wait)
+                continue
+            raise last_err
+        try:
+            d = r.json()
+        except Exception:
+            raise RuntimeError("trace.moe HTTP %s" % r.status_code)
+        if r.status_code != 200 or d.get("error"):
+            raise RuntimeError("trace.moe: %s" % (d.get("error") or r.status_code))
+        return d.get("result") or []
+    raise last_err or RuntimeError("trace.moe failed")
 
 
 def _title_ok(a):
@@ -389,6 +389,8 @@ def _ep_int(v):
 
 
 async def trace_episode(path, dur, work):
+    """Episode ke beech ke scene (intro/outro se door) ka frame trace.moe ko bhejta hai.
+    Return: (episode, similarity, error)"""
     base = dur if dur and dur > 0 else 600
     err = None
     for i, frac in enumerate((0.5, 0.35)):
@@ -428,6 +430,7 @@ async def edit_post(bot, entry, key, status=None, quick=False):
 
 
 async def refresh_post_photo(bot, key):
+    """Episode ka post pehle video-frame se bana tha, ab asli thumbnail aa gaya -> post ki photo badal do."""
     entry = U()["eps"].get(key)
     if not entry or not entry.get("post") or not entry.get("frame_thumb") or not entry.get("thumb"):
         return
@@ -443,12 +446,16 @@ async def refresh_post_photo(bot, key):
 
 
 def ctrl_markup(tr):
+    """Admin DM control panel ke buttons — pause state ke hisaab se label badalta hai."""
     toggle = InlineKeyboardButton("⏸ Pause", callback_data="ul:pause") if tr.paused.is_set() \
         else InlineKeyboardButton("▶️ Resume", callback_data="ul:resume")
     return InlineKeyboardMarkup([[toggle, InlineKeyboardButton("⛔ Cancel", callback_data="ul:cancel")]])
 
 
 class Tracker:
+    """Download (0-50%) + upload (50-100%) ka ek hi progress bar output post ke caption me,
+    aur admin ke DM me bhi (pause/resume/cancel control ke saath) — chahe output post bana ho ya nahi."""
+
     def __init__(self, bot):
         self.bot = bot
         self.key = None
@@ -460,8 +467,8 @@ class Tracker:
         self.ctrl_id = None
         self.cancelled = False
         self.paused = asyncio.Event()
-        self.paused.set()
-        self._prev = {}
+        self.paused.set()   # set = chal raha hai, clear = paused
+        self._prev = {}     # phase -> (bytes_so_far, timestamp) — speed (Mbps) nikalne ke liye
 
     async def start_ctrl(self, label):
         try:
@@ -477,16 +484,16 @@ class Tracker:
             now = time.time()
             if now - self.last < PROGRESS_EVERY:
                 return
-            mbs = 0.0
+            mbps = 0.0
             prev = self._prev.get(phase)
             if prev:
                 pb, pt = prev
                 dt = now - pt
                 if dt > 0:
-                    mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # MB/s
+                    mbps = (cur_bytes - pb) * 8 / dt / 1_000_000   # bytes -> megabits/sec
             self._prev[phase] = (cur_bytes, now)
             self.last = now
-            line = status_line(self.quality, pct, self.start, phase, mbs, cur_bytes, tot_bytes)
+            line = status_line(self.quality, pct, self.start, phase, mbps, cur_bytes, tot_bytes)
             entry = U()["eps"].get(self.key) if self.key else None
             if entry and entry.get("post"):
                 self.touched.add(self.key)
@@ -501,6 +508,8 @@ class Tracker:
             print("[UPLOADER] progress error:", repr(e))
 
     async def _gate(self):
+        """Har progress tick pe cancel/pause check. StopTransmission raise karne se pyrogram
+        download/upload turant aur cleanly ruk jata hai (crash nahi), aur None return karta hai."""
         if self.cancelled:
             raise StopTransmission
         await self.paused.wait()
@@ -518,6 +527,7 @@ class Tracker:
             await self._push(50 + cur * 50 / tot, "upload", cur, tot)
 
     async def clear(self):
+        """Progress line hata do (auto-delete) aur post ko final buttons ke saath chhod do."""
         for k in list(self.touched):
             entry = U()["eps"].get(k)
             if entry and entry.get("post"):
@@ -527,12 +537,13 @@ class Tracker:
             try:
                 await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id,
                                                   "⛔ Cancel ho gaya." if self.cancelled else "✅ Done.",
-                                                  reply_markup=None)
+                                                  reply_markup=None)   # Pause/Cancel buttons hata do, warna agle job pe bhi dikhte rahenge
             except Exception:
                 pass
             self.ctrl_id = None
 
     async def rollback(self):
+        """Upload fail/cancel ho gaya aur post me koi quality nahi hai -> khali post delete."""
         k, self.created = self.created, None
         entry = U()["eps"].get(k) if k else None
         if entry and entry.get("post") and not entry["links"]:
@@ -547,7 +558,7 @@ class Tracker:
 
 # ───────────────── main flow ─────────────────
 QUEUE = None
-ACTIVE = None
+ACTIVE = None   # current Tracker — single worker hai, isliye ek waqt me ek hi job active hoti hai
 
 
 async def notify(bot, text):
@@ -572,12 +583,6 @@ async def process(bot, user, msg):
         return
 
     src_text = " ".join(x for x in (msg.caption, fname) if x)
-
-    # Anime check compulsory — bina Naruto Shippuden download hi mat karo
-    if not anime_ok(src_text):
-        print("[UPLOADER] non-anime skip:", src_text[:100])
-        return
-
     info = parse_source(src_text)
     pre_key = pre_resolve(info)
 
@@ -586,6 +591,7 @@ async def process(bot, user, msg):
     h0 = getattr(media, "height", 0) or 0
     if h0:
         tr.quality = q_from_size(h0, getattr(media, "width", 0) or 0)
+    # naam se episode pata hai aur ye quality pehle se post me hai -> download hi mat karo
     e0 = cfg["eps"].get(pre_key) if pre_key else None
     if e0 and tr.quality and tr.quality in e0["links"]:
         return
@@ -594,50 +600,40 @@ async def process(bot, user, msg):
     work = os.path.join(WORK, str(msg.id))
     os.makedirs(work, exist_ok=True)
     try:
-        await tr.start_ctrl(src_text[:80] or fname or "video")
+        await tr.start_ctrl(src_text[:80] or fname or "video")   # admin DM control panel — pehle hi tick se live
         path = await user.download_media(msg, file_name=os.path.join(work, "src_" + (fname or "video.mp4")),
                                          progress=tr.on_download)
-        if path is None:
+        if path is None:   # admin ne Cancel dabaya download ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
             return await tr.rollback()
         p = await asyncio.to_thread(probe, path)
-        quality = q_from_size(p["h"], p["w"])
+        quality = q_from_size(p["h"], p["w"])      # asli quality file ki resolution se, naam me kuch bhi likha ho
         tr.quality = quality
         if p["dur"] and p["dur"] < MIN_EP_SECONDS:
             return await notify(bot, "ℹ️ Video chhota hai (%s), episode nahi lagta, skip kiya." % fmt_time(p["dur"]))
         if not p["audio"]:
             return await notify(bot, "🔇 %s me audio hai hi nahi, skip kiya." % (src_text[:60] or "Video"))
-
-        # Hindi audio check compulsory
-        hindi_ok, _audio_idx = await asyncio.to_thread(has_hindi_audio, p, src_text)
-        if not hindi_ok:
-            return await notify(bot, "🔇 %s me Hindi audio nahi mila, skip kiya." % (src_text[:60] or "Video"))
-
         if await asyncio.to_thread(is_silent, path, p["dur"]):
             return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya. Source se fixed aayega to utha lunga." % (src_text[:60], quality))
 
-        # Episode pehchaan
-        # - TRACE_API_KEY set hai (paid): hamesha verify (wrong filename bhi pakad lega)
-        # - empty (guest): sirf tab call jab filename se episode resolve nahi hua (quota bachao)
-        key = pre_key
-        if TRACE_API_KEY:
+        # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
+        # Guest mode (no API key) me trace.moe ka quota shared hota hai. Agar filename se
+        # episode already pata hai (pre_key), to trace.moe call skip karo — quota waste nahi hoga
+        # aur 429 rate-limit nahi lagega. Agar key set hai (paid), to hamesha verify karo.
+        if not TRACE_API_KEY and pre_key:
+            key = pre_key
+            print("[TRACE] guest mode + filename se episode %s known -> trace.moe skip" % key)
+        else:
             t_ep, sim, terr = await trace_episode(path, p["dur"], work)
             if t_ep:
-                if pre_key and pre_key != str(t_ep):
-                    await notify(bot, "⚠️ Naam se Episode %s lag raha tha par trace.moe Episode %s bol raha hai. trace.moe ka use kiya." % (pre_key, t_ep))
                 key = str(t_ep)
                 await notify(bot, "🔎 trace.moe: Episode %s (%d%% match)" % (key, round(sim * 100)))
+                if pre_key and pre_key != key:
+                    await notify(bot, "⚠️ Naam se Episode %s lag raha tha par trace.moe Episode %s bol raha hai. trace.moe ka use kiya." % (pre_key, key))
             else:
+                key = pre_key
                 if terr:
                     await notify(bot, "⚠️ %s%s" % (terr, (" → naam se kaam chala raha hoon (Episode %s)" % key) if key else ""))
-        else:
-            if not key:
-                t_ep, sim, terr = await trace_episode(path, p["dur"], work)
-                if t_ep:
-                    key = str(t_ep)
-                    await notify(bot, "🔎 trace.moe (guest): Episode %s (%d%% match)" % (key, round(sim * 100)))
-                elif terr:
-                    await notify(bot, "⚠️ %s" % terr)
         if key is None:
             return await notify(bot, "⚠️ Episode pehchana nahi gaya, skip kiya:\n%s" % (src_text[:200] or "(no caption)"))
 
@@ -657,6 +653,7 @@ async def process(bot, user, msg):
         if quality in entry["links"]:
             return await notify(bot, "ℹ️ Episode %s %s pehle se post me hai, skip kiya." % (key, quality))
 
+        # ── rename (thumb wale naam ka template) ──
         vals = vals_for(entry, key, quality)
         tpl = entry.get("tpl") or cfg.get("rename") or DEFAULT_RENAME
         ext = os.path.splitext(fname)[1].lower() or ".mp4"
@@ -673,6 +670,8 @@ async def process(bot, user, msg):
             os.replace(path, final)
         name = base + ext
 
+        # ── thumbnail: database (storage channel) se, nahi to video ka frame, nahi to local banner ──
+        # teen tier hai taaki pehli verified quality par post COMPULSORY bane — kabhi raise/skip nahi hota
         thumb_jpg = os.path.join(work, "thumb.jpg")
         use_thumb = False
         if entry.get("thumb"):
@@ -697,8 +696,9 @@ async def process(bot, user, msg):
                               "/addautothumb se thumb daloge to post ki photo apne aap badal jayegi."
                               % (key, "banner (placeholder)" if placeholder else "video ka frame"))
 
+        # ── output post: pehli verified quality par naya post COMPULSORY banta hai (progress ke saath) ──
         if not entry.get("post"):
-            photo = entry["thumb"] if use_thumb else frame_jpg
+            photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
                                         caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
                                         reply_markup=post_markup(entry))
@@ -708,13 +708,14 @@ async def process(bot, user, msg):
             tr.touched.add(key)
             db.dirty = True
 
+        # ── storage me upload (isi se genlink banta hai) ──
         await notify(bot, "⬆️ Upload: %s" % name)
         cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
         sent = await bot.send_video(db.sid, final, caption=cap_file, file_name=name,
                                     thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,
                                     duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                                     progress=tr.on_upload)
-        if sent is None:
+        if sent is None:   # admin ne Cancel dabaya upload ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
             return await tr.rollback()
         token = new_token()
@@ -725,7 +726,7 @@ async def process(bot, user, msg):
         tr.touched.add(key)
         db.dirty = True
         await db.save(bot)
-        await tr.clear()
+        await tr.clear()     # progress line hat gayi, nayi quality ka button lag gaya
         await notify(bot, "✅ Episode %s %s post ho gaya." % (key, quality))
     except Exception:
         await tr.rollback()
@@ -756,19 +757,9 @@ async def start_userbot(bot):
         return
     try:
         user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING,
-                      in_memory=True, max_concurrent_transmissions=MAX_PAR)
-        attempt = 0
-        while True:
-            try:
-                await user.start()
-                break
-            except FloodWait as e:
-                attempt += 1
-                wait_s = int(e.value) + 5
-                print("[FLOODWAIT] userbot: Telegram ne %ds wait bola (attempt %d). Sleeping..."
-                      % (wait_s, attempt), flush=True)
-                await asyncio.sleep(wait_s)
-        async for _ in user.get_dialogs():
+                      in_memory=True, max_concurrent_transmissions=MAX_PAR)   # download fast — parallel parts
+        await user.start()
+        async for _ in user.get_dialogs():   # peers cache me aa jayein
             pass
     except Exception as e:
         print("[UPLOADER] userbot start failed:", repr(e))
@@ -836,7 +827,7 @@ async def uploader_toggle(c, m):
 
 @Client.on_message(filters.command("addautothumb") & filters.private & admin_f)
 async def addautothumb(c, m):
-    BUSY[m.chat.id] = time.time() + 600
+    BUSY[m.chat.id] = time.time() + 600     # is dauran bheji photo "personal thumbnail" na ban jaye
     await m.reply(
         "🖼 Episode ka thumbnail (banner) photo bhejo.\n"
         "Phir us <b>photo ke reply</b> me naam likho, jaise:\n\n"
@@ -896,6 +887,7 @@ async def bulk_thumbs(c, m):
         shutil.rmtree(work, ignore_errors=True)
 
 
+# single thumbnail: photo bhejo (/addautothumb ke baad ya seedha), phir uske reply me naam likho
 @Client.on_message(filters.text & filters.reply & filters.private & admin_f & ~filters.regex(r"^/"), group=2)
 async def thumb_name(c, m):
     r = m.reply_to_message
@@ -904,6 +896,8 @@ async def thumb_name(c, m):
     info = parse_info(m.text)
     if info["abs"] is None:
         return await m.reply("⚠️ Naam me 'Episode <number>' hona chahiye.\nExample: Naruto Shippuden Season 19 Episode 395(02) [{Quality}] [@SenpaiAnimess]")
+    # photo ko storage/database channel pe backup kar ke uska file_id use karo — original chat/message
+    # delete ho jaye to bhi thumbnail zinda rahe aur post photo isi se refresh/reuse hoti rahe
     sent = await safe(c.send_photo, db.sid, r.photo.file_id)
     if not sent:
         return await m.reply("❌ Thumbnail database/storage channel pe save nahi ho paya, dobara try karo.")
@@ -914,6 +908,7 @@ async def thumb_name(c, m):
     await refresh_post_photo(c, key)
 
 
+# ───────── Admin DM control panel: Pause / Resume / Cancel (live job) ─────────
 @Client.on_callback_query(filters.regex(r"^ul:(pause|resume|cancel)$") & admin_f)
 async def ul_ctrl(c, cq):
     tr = ACTIVE
@@ -928,7 +923,7 @@ async def ul_ctrl(c, cq):
         await cq.answer("▶️ Resume")
     else:
         tr.cancelled = True
-        tr.paused.set()
+        tr.paused.set()   # paused tha to pehle unblock karo taaki StopTransmission turant fire ho
         await cq.answer("⛔ Cancel ho raha hai...")
     try:
         await cq.message.edit_reply_markup(ctrl_markup(tr))
@@ -937,6 +932,7 @@ async def ul_ctrl(c, cq):
             print("[UPLOADER] ctrl button refresh failed:", repr(e))
 
 
+# ───────── Auto start (main.py edit nahi): db.load ke baad userbot chalu ─────────
 _orig_load = db.load
 
 
