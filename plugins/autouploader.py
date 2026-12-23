@@ -248,11 +248,14 @@ def bar(pct, n=10):
     return "▰" * f + "▱" * (n - f)
 
 
-def status_line(quality, pct, start):
+def status_line(quality, pct, start, phase="download", mbps=0.0):
     pct = max(0, min(100, pct))
     el = time.time() - start
     eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
-    return "⏳ <b>%s</b> upload ho raha hai...\n%s <b>%d%%</b>%s" % (quality or "Naya quality", bar(pct), int(pct), eta)
+    verb = "download" if phase == "download" else "upload"
+    spd = (" • 🚀 %.1f Mbps" % mbps) if mbps > 0 else ""
+    return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s" % (quality or "Naya quality", verb, bar(pct),
+                                                                    int(pct), spd, eta)
 
 
 # ───────────────── ffmpeg ─────────────────
@@ -426,22 +429,32 @@ class Tracker:
         self.cancelled = False
         self.paused = asyncio.Event()
         self.paused.set()   # set = chal raha hai, clear = paused
+        self._prev = {}     # phase -> (bytes_so_far, timestamp) — speed (Mbps) nikalne ke liye
 
     async def start_ctrl(self, label):
         try:
-            m = await self.bot.send_message(ADMIN_ID, "⏳ <b>%s</b>\n%s" % (label, status_line("", 0, self.start)),
+            line = status_line("", 0, self.start, "download", 0.0)
+            m = await self.bot.send_message(ADMIN_ID, "⏳ <b>%s</b>\n%s" % (label, line),
                                             reply_markup=ctrl_markup(self))
             self.ctrl_id = m.id
         except Exception as e:
             print("[UPLOADER] ctrl msg failed:", repr(e))
 
-    async def _push(self, pct):
+    async def _push(self, pct, phase, cur_bytes):
         try:
             now = time.time()
             if now - self.last < PROGRESS_EVERY:
                 return
+            mbps = 0.0
+            prev = self._prev.get(phase)
+            if prev:
+                pb, pt = prev
+                dt = now - pt
+                if dt > 0:
+                    mbps = (cur_bytes - pb) * 8 / dt / 1_000_000   # bytes -> megabits/sec
+            self._prev[phase] = (cur_bytes, now)
             self.last = now
-            line = status_line(self.quality, pct, self.start)
+            line = status_line(self.quality, pct, self.start, phase, mbps)
             entry = U()["eps"].get(self.key) if self.key else None
             if entry and entry.get("post"):
                 self.touched.add(self.key)
@@ -467,12 +480,12 @@ class Tracker:
     async def on_download(self, cur, tot):
         await self._gate()
         if tot:
-            await self._push(cur * 50 / tot)
+            await self._push(cur * 50 / tot, "download", cur)
 
     async def on_upload(self, cur, tot):
         await self._gate()
         if tot:
-            await self._push(50 + cur * 50 / tot)
+            await self._push(50 + cur * 50 / tot, "upload", cur)
 
     async def clear(self):
         """Progress line hata do (auto-delete) aur post ko final buttons ke saath chhod do."""
@@ -484,7 +497,8 @@ class Tracker:
         if self.ctrl_id:
             try:
                 await self.bot.edit_message_text(ADMIN_ID, self.ctrl_id,
-                                                  "⛔ Cancel ho gaya." if self.cancelled else "✅ Done.")
+                                                  "⛔ Cancel ho gaya." if self.cancelled else "✅ Done.",
+                                                  reply_markup=None)   # Pause/Cancel buttons hata do, warna agle job pe bhi dikhte rahenge
             except Exception:
                 pass
             self.ctrl_id = None
@@ -640,7 +654,7 @@ async def process(bot, user, msg):
         if not entry.get("post"):
             photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
-                                        caption=post_text(entry, key, status_line(quality, 50, tr.start)),
+                                        caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
                                         reply_markup=post_markup(entry))
             entry["post"] = post.id
             entry["frame_thumb"] = not use_thumb
@@ -652,7 +666,7 @@ async def process(bot, user, msg):
         await notify(bot, "⬆️ Upload: %s" % name)
         cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
         sent = await bot.send_video(db.sid, final, caption=cap_file, file_name=name,
-                                    thumb=thumb_jpg if os.path.exists(thumb_jpg) else None,
+                                    thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip — Telegram apna default laga lega; POST photo (neeche) alag hai aur hamesha banti hai
                                     duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                                     progress=tr.on_upload)
         if sent is None:   # admin ne Cancel dabaya upload ke dauran
