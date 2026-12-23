@@ -48,6 +48,17 @@ async def main():
                  max_concurrent_transmissions=MAX_PAR)   # upload fast — parallel parts (bot.send_video etc.)
     await app.start()
     print("✅ Bot started as @%s" % app.me.username)
+    try:
+        # in_memory=True hone ki wajah se har restart par peer-cache khali hota hai. OUTPUT_CHANNEL
+        # (autouploader) pe sirf bot SEND/EDIT karta hai, kabhi receive nahi — isliye wahan ka peer
+        # khud-ba-khud cache nahi hota jab tak koi fresh update na aaye, aur edit_message "Peer id
+        # invalid" se fail hota hai. get_dialogs() bot ke saare member/admin channels ek baar me
+        # cache kar deta hai (userbot side me yahi trick SOURCE_CHANNEL ke liye already lagi hai).
+        async for _ in app.get_dialogs():
+            pass
+        print("[PEER] bot ke dialogs cache ho gaye (OUTPUT_CHANNEL etc.)")
+    except Exception as e:
+        print("[PEER] get_dialogs warm-up fail:", repr(e))
     if not await load_storage(app):
         print("❌ Storage channel error: channel resolve nahi hua.")
         print("Check: bot us channel me ADMIN hai (post/pin/delete) aur STORAGE_CHANNEL_INPUT sahi ID hai.")
