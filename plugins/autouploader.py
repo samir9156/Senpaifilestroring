@@ -36,6 +36,12 @@ MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # is
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
 MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
 
+# audio language check (Whisper se) — galat-language upload rokne ke liye
+AUDIO_LANG_CHECK = os.environ.get("AUDIO_LANG_CHECK", "1").strip() not in ("0", "false", "False")
+REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hi").strip().lower()        # ISO code: hi=Hindi, ja=Japanese, en=English...
+AUDIO_LANG_MIN_CONF = float(os.environ.get("AUDIO_LANG_MIN_CONF", "0.5"))    # isse kam confidence pe bharosa nahi, upload hone do
+WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "base").strip()   # tiny/base/small — bada = zyada accurate, thoda slow
+
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
 
@@ -300,6 +306,46 @@ def is_silent(path, dur):
     if not m:
         return False
     return m.group(1) == "-inf" or float(m.group(1)) < -60
+
+
+_WHISPER_MODEL = None
+
+
+def _get_whisper():
+    """Model sirf ek baar load hota hai (lazy singleton), fir har episode isi ko reuse karta hai."""
+    global _WHISPER_MODEL
+    if _WHISPER_MODEL is None:
+        from faster_whisper import WhisperModel
+        _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
+    return _WHISPER_MODEL
+
+
+def extract_audio_clip(path, out, start_sec, secs=25):
+    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path,
+                    "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out], capture_output=True)
+    return os.path.exists(out) and os.path.getsize(out) > 0
+
+
+def _detect_lang_sync(wav):
+    model = _get_whisper()
+    # segments generator ko consume karne ki zaroorat nahi — language detection 'info' me transcribe()
+    # ke return hote hi ready hota hai (Whisper pehle language decide karta hai, phir transcribe karta hai)
+    _, info = model.transcribe(wav, language=None, vad_filter=False, without_timestamps=True)
+    return info.language, info.language_probability
+
+
+async def detect_audio_lang(path, dur, work):
+    """Episode ke beech ka ~25 sec audio nikal ke Whisper se bhasha pehchanta hai.
+    Return: (lang_code or None, confidence 0-1)"""
+    clip = os.path.join(work, "lang.wav")
+    start = max(0, (dur or 600) * 0.3)
+    if not await asyncio.to_thread(extract_audio_clip, path, clip, start):
+        return None, 0.0
+    try:
+        return await asyncio.to_thread(_detect_lang_sync, clip)
+    except Exception as e:
+        print("[UPLOADER] lang detect failed:", repr(e))
+        return None, 0.0
 
 
 def grab_frame(path, out, dur):
@@ -605,6 +651,14 @@ async def process(bot, user, msg):
         if await asyncio.to_thread(is_silent, path, p["dur"]):
             return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya. Source se fixed aayega to utha lunga." % (src_text[:60], quality))
 
+        # ── audio language check (Whisper se, "Hindi #Official" galat na nikal jaaye) ──
+        audio_lang, audio_conf = (None, 0.0)
+        if AUDIO_LANG_CHECK:
+            audio_lang, audio_conf = await detect_audio_lang(path, p["dur"], work)
+            if audio_lang and audio_lang != REQUIRED_LANG and audio_conf >= AUDIO_LANG_MIN_CONF:
+                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai (%d%% confidence), <b>%s</b> nahi — skip kiya:\n%s"
+                                          % (audio_lang, round(audio_conf * 100), REQUIRED_LANG, src_text[:120] or quality))
+
         # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
         t_ep, sim, terr = await trace_episode(path, p["dur"], work)
         if t_ep:
@@ -714,6 +768,8 @@ async def process(bot, user, msg):
             "height": p["h"],
             "name": name,
             "uploaded_at": int(time.time()),
+            "audio_lang": audio_lang,
+            "audio_lang_conf": round(audio_conf, 3),
         }
         cfg["seen"] = (cfg["seen"] + [media.file_unique_id])[-500:]
         tr.created = None
