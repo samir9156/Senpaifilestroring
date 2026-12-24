@@ -170,9 +170,6 @@ def bold(s):
     return "".join(_BOLD.get(ch, ch) for ch in s)
 
 
-# Telegram Bot API me inline button ka background color customize NAHI hota — har button client ke
-# theme-accent color me hi dikhta hai, chahe URL button ho ya callback. "blue"/"red" literally possible
-# nahi hai. Sabse paas wala equivalent: label ke aage color-indicator emoji — quality = 🔵, join = 🔴.
 _QLABEL = {"2160p": "4K"}
 
 
@@ -180,11 +177,17 @@ def qlabel(q):
     return _QLABEL.get(q, q)
 
 
+def link_url(v):
+    """entry['links'][q] purane db entries me plain URL string ho sakta hai, nayi entries me
+    metadata dict (url/size/duration/...) — dono support karo."""
+    return v["url"] if isinstance(v, dict) else v
+
+
 def build_rows(links):
     order = sorted(links, key=lambda q: int(q[:-1]))
-    btns = [["🔵 " + bold(qlabel(q)), links[q]] for q in order]
+    btns = [[bold(qlabel(q)), link_url(links[q])] for q in order]
     rows = [btns[i:i + 3] for i in range(0, len(btns), 3)]
-    join = ["🔴 " + bold(JOIN_TEXT), MAIN_LINK]
+    join = [bold(JOIN_TEXT), MAIN_LINK]
     if rows and len(rows[-1]) == 1:
         rows[-1].append(join)
     else:
@@ -266,12 +269,12 @@ def fmt_size(n):
         n /= 1024.0
 
 
-def status_line(quality, pct, start, phase="download", mbps=0.0, cur_bytes=0, tot_bytes=0):
+def status_line(quality, pct, start, phase="download", mbs=0.0, cur_bytes=0, tot_bytes=0):
     pct = max(0, min(100, pct))
     el = time.time() - start
     eta = (" • ⏱ %s baaki" % fmt_time(el * (100 - pct) / pct)) if pct >= 3 else ""
     verb = "Server se download" if phase == "download" else "Channel pe upload"
-    spd = (" • 🚀 %.1f Mbps" % mbps) if mbps > 0 else ""
+    spd = (" • 🚀 %.1f MB/s" % mbs) if mbs > 0 else ""
     size = (" • 📦 %s / %s" % (fmt_size(cur_bytes), fmt_size(tot_bytes))) if tot_bytes else ""
     return "⏳ <b>%s</b> %s ho raha hai...\n%s <b>%d%%</b>%s%s%s" % (quality or "Naya quality", verb, bar(pct),
                                                                       int(pct), size, spd, eta)
@@ -382,7 +385,13 @@ async def trace_episode(path, dur, work):
         except Exception as e:
             return None, None, str(e)
         for r in res:
+            # docs.md ke mutabiq 'episode' aksar null hota hai (filename-parse ka result) —
+            # 'episode_start'/'episode_end' hamesha reliable hote hain (dono same hote hain single-ep file ke liye)
             ep = _ep_int(r.get("episode"))
+            if ep is None:
+                ep = _ep_int(r.get("episode_start"))
+            if ep is None:
+                ep = _ep_int(r.get("episode_end"))
             sim = float(r.get("similarity") or 0)
             if ep and sim >= TRACE_MIN_SIM and _title_ok(r.get("anilist")):
                 return ep, sim, None
@@ -464,16 +473,16 @@ class Tracker:
             now = time.time()
             if now - self.last < PROGRESS_EVERY:
                 return
-            mbps = 0.0
+            mbs = 0.0
             prev = self._prev.get(phase)
             if prev:
                 pb, pt = prev
                 dt = now - pt
                 if dt > 0:
-                    mbps = (cur_bytes - pb) * 8 / dt / 1_000_000   # bytes -> megabits/sec
+                    mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # bytes -> MB/sec
             self._prev[phase] = (cur_bytes, now)
             self.last = now
-            line = status_line(self.quality, pct, self.start, phase, mbps, cur_bytes, tot_bytes)
+            line = status_line(self.quality, pct, self.start, phase, mbs, cur_bytes, tot_bytes)
             entry = U()["eps"].get(self.key) if self.key else None
             if entry and entry.get("post"):
                 self.touched.add(self.key)
@@ -622,6 +631,9 @@ async def process(bot, user, msg):
             if info["season"] and info["paren"]:
                 cfg["alias"].setdefault("s%de%d" % (info["season"], info["paren"]), key)
             db.dirty = True
+        if t_ep:   # trace.moe ka pura match-data database.json me store — kabhi bhi review kar sako
+            entry["trace"] = {"episode": t_ep, "similarity": round(sim, 4), "matched_at": int(time.time())}
+            db.dirty = True
         tr.key = key
         if quality in entry["links"]:
             return await notify(bot, "ℹ️ Episode %s %s pehle se post me hai, skip kiya." % (key, quality))
@@ -693,7 +705,16 @@ async def process(bot, user, msg):
             return await tr.rollback()
         token = new_token()
         db.data["links"][token] = {"ids": [sent.id], "secure": False, "timer": LINK_TIMER_MIN * 60, "time": int(time.time())}
-        entry["links"][quality] = "https://t.me/%s?start=%s" % (bot.me.username, token)
+        # sirf URL nahi — size/duration/resolution/naam/time sab database.json me store, baad me kabhi bhi kaam aa sakta hai
+        entry["links"][quality] = {
+            "url": "https://t.me/%s?start=%s" % (bot.me.username, token),
+            "size": getattr(getattr(sent, "video", None), "file_size", None) or os.path.getsize(final),
+            "duration": int(p["dur"]),
+            "width": p["w"],
+            "height": p["h"],
+            "name": name,
+            "uploaded_at": int(time.time()),
+        }
         cfg["seen"] = (cfg["seen"] + [media.file_unique_id])[-500:]
         tr.created = None
         tr.touched.add(key)
