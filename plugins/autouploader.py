@@ -36,11 +36,18 @@ MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # is
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
 MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
 
-# audio language check (Whisper se) — galat-language upload rokne ke liye
+# audio language check (Groq free Whisper API se) — galat-language upload rokne ke liye
 AUDIO_LANG_CHECK = os.environ.get("AUDIO_LANG_CHECK", "1").strip() not in ("0", "false", "False")
-REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hi").strip().lower()        # ISO code: hi=Hindi, ja=Japanese, en=English...
-AUDIO_LANG_MIN_CONF = float(os.environ.get("AUDIO_LANG_MIN_CONF", "0.5"))    # isse kam confidence pe bharosa nahi, upload hone do
-WHISPER_MODEL_SIZE = os.environ.get("WHISPER_MODEL_SIZE", "base").strip()   # tiny/base/small — bada = zyada accurate, thoda slow
+REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hindi").strip().lower()     # Whisper language NAME (code nahi): hindi/english/japanese/tamil...
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()                   # groq.com se free console key
+GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo").strip()  # ya "whisper-large-v3"
+
+# input channel ke text-announcement ("next episode on <date>") ko reword karke output pe daalna
+ANNOUNCE_WATCH = os.environ.get("ANNOUNCE_WATCH", "1").strip() not in ("0", "false", "False")
+ANNOUNCE_TPL = os.environ.get("ANNOUNCE_TPL") or (
+    "🎉 <b>Today's Episodes Are Uploaded</b>\n"
+    "📅 Another Episode Will Be Upload On <b>{date}</b>"
+)
 
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
@@ -308,43 +315,46 @@ def is_silent(path, dur):
     return m.group(1) == "-inf" or float(m.group(1)) < -60
 
 
-_WHISPER_MODEL = None
-
-
-def _get_whisper():
-    """Model sirf ek baar load hota hai (lazy singleton), fir har episode isi ko reuse karta hai."""
-    global _WHISPER_MODEL
-    if _WHISPER_MODEL is None:
-        from faster_whisper import WhisperModel
-        _WHISPER_MODEL = WhisperModel(WHISPER_MODEL_SIZE, device="cpu", compute_type="int8")
-    return _WHISPER_MODEL
-
-
 def extract_audio_clip(path, out, start_sec, secs=25):
+    """Episode ke beech ka ek chota dialogue-wala clip nikalta hai (intro/outro se door, 30% mark —
+    wahan background music ke bajaye characters bol rahe hote hain)."""
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path,
                     "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out], capture_output=True)
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
-def _detect_lang_sync(wav):
-    model = _get_whisper()
-    # segments generator ko consume karne ki zaroorat nahi — language detection 'info' me transcribe()
-    # ke return hote hi ready hota hai (Whisper pehle language decide karta hai, phir transcribe karta hai)
-    _, info = model.transcribe(wav, language=None, vad_filter=False, without_timestamps=True)
-    return info.language, info.language_probability
+def _groq_lang_sync(wav):
+    """Groq ka free Whisper-compatible endpoint — clip bhejo, bolti hui bhasha wapas aati hai
+    (poora transcript/dialogue text nahi chahiye, bas detected language)."""
+    with open(wav, "rb") as f:
+        r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
+                           headers={"Authorization": "Bearer %s" % GROQ_API_KEY},
+                           data={"model": GROQ_MODEL, "response_format": "verbose_json"},
+                           files={"file": ("clip.wav", f, "audio/wav")}, timeout=60)
+    try:
+        d = r.json()
+    except Exception:
+        raise RuntimeError("groq HTTP %s" % r.status_code)
+    if r.status_code != 200:
+        raise RuntimeError("groq error: %s" % (d.get("error") or d))
+    lang = (d.get("language") or "").strip().lower()
+    text = (d.get("text") or "").strip()
+    return (lang or None), (1.0 if (lang and text) else 0.0)
 
 
 async def detect_audio_lang(path, dur, work):
-    """Episode ke beech ka ~25 sec audio nikal ke Whisper se bhasha pehchanta hai.
-    Return: (lang_code or None, confidence 0-1)"""
+    """Episode ke beech ka ~25 sec (dialogue wala hissa) audio nikal ke Groq free Whisper API se
+    bhasha pehchanta hai. Return: (language_name ya None, confidence 0/1) — e.g. ('hindi', 1.0)."""
+    if not GROQ_API_KEY:
+        return None, 0.0
     clip = os.path.join(work, "lang.wav")
     start = max(0, (dur or 600) * 0.3)
     if not await asyncio.to_thread(extract_audio_clip, path, clip, start):
         return None, 0.0
     try:
-        return await asyncio.to_thread(_detect_lang_sync, clip)
+        return await asyncio.to_thread(_groq_lang_sync, clip)
     except Exception as e:
-        print("[UPLOADER] lang detect failed:", repr(e))
+        print("[UPLOADER] groq lang detect failed:", repr(e))
         return None, 0.0
 
 
@@ -596,6 +606,30 @@ QUEUE = None
 ACTIVE = None   # current Tracker — single worker hai, isliye ek waqt me ek hi job active hoti hai
 
 
+_MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september",
+           "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec")
+_MONTH_RE = "(?:%s)" % "|".join(_MONTHS)
+DATE_RE = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\s+%s(?:\s+\d{2,4})?|%s\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{2,4})?"
+                     % (_MONTH_RE, _MONTH_RE), re.I)
+_ANNOUNCE_KW = ("episode", "upload", "update")
+
+
+async def announce_from_source(bot, text):
+    """Input channel ka text announcement ("next episode on 24th December" jaisa kuch) dhoondo,
+    date nikalo, apne style me reword karke output channel pe daal do."""
+    low = text.lower()
+    if not any(k in low for k in _ANNOUNCE_KW):
+        return
+    m = DATE_RE.search(text)
+    if not m:
+        return
+    try:
+        await bot.send_message(OUTPUT_CHANNEL, ANNOUNCE_TPL.format(date=m.group(0).strip()))
+        print("[UPLOADER] announce posted:", m.group(0).strip())
+    except Exception as e:
+        print("[UPLOADER] announce post failed:", repr(e))
+
+
 async def notify(bot, text):
     try:
         await bot.send_message(ADMIN_ID, text, disable_web_page_preview=True)
@@ -626,10 +660,9 @@ async def process(bot, user, msg):
     h0 = getattr(media, "height", 0) or 0
     if h0:
         tr.quality = q_from_size(h0, getattr(media, "width", 0) or 0)
-    # naam se episode pata hai aur ye quality pehle se post me hai -> download hi mat karo
-    e0 = cfg["eps"].get(pre_key) if pre_key else None
-    if e0 and tr.quality and tr.quality in e0["links"]:
-        return
+    # NOTE: pehle yahan "quality already post me hai to download hi mat karo" wala early-skip tha.
+    # hata diya — ab agar koi episode dobara upload ho (fixed/updated re-upload), usko REPLACE karna hai,
+    # ignore nahi. Final decision (naya vs update) precise key+quality resolve hone ke baad niche hoti hai.
     tr.key = pre_key
 
     work = os.path.join(WORK, str(msg.id))
@@ -655,9 +688,9 @@ async def process(bot, user, msg):
         audio_lang, audio_conf = (None, 0.0)
         if AUDIO_LANG_CHECK:
             audio_lang, audio_conf = await detect_audio_lang(path, p["dur"], work)
-            if audio_lang and audio_lang != REQUIRED_LANG and audio_conf >= AUDIO_LANG_MIN_CONF:
-                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai (%d%% confidence), <b>%s</b> nahi — skip kiya:\n%s"
-                                          % (audio_lang, round(audio_conf * 100), REQUIRED_LANG, src_text[:120] or quality))
+            if audio_lang and audio_lang != REQUIRED_LANG and audio_conf > 0:
+                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai, <b>%s</b> nahi — skip kiya:\n%s"
+                                          % (audio_lang, REQUIRED_LANG, src_text[:120] or quality))
 
         # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
         t_ep, sim, terr = await trace_episode(path, p["dur"], work)
@@ -689,8 +722,8 @@ async def process(bot, user, msg):
             entry["trace"] = {"episode": t_ep, "similarity": round(sim, 4), "matched_at": int(time.time())}
             db.dirty = True
         tr.key = key
-        if quality in entry["links"]:
-            return await notify(bot, "ℹ️ Episode %s %s pehle se post me hai, skip kiya." % (key, quality))
+        old_link = entry["links"].get(quality)   # agar ye quality pehle se post me hai -> ye ek UPDATE/re-upload hai
+        is_update = old_link is not None
 
         # ── rename (thumb wale naam ka template) ──
         vals = vals_for(entry, key, quality)
@@ -757,11 +790,27 @@ async def process(bot, user, msg):
         if sent is None:   # admin ne Cancel dabaya upload ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
             return await tr.rollback()
-        token = new_token()
-        db.data["links"][token] = {"ids": [sent.id], "secure": False, "timer": LINK_TIMER_MIN * 60, "time": int(time.time())}
+
+        old_token = old_link.get("token") if isinstance(old_link, dict) else None
+        if is_update and old_token and old_token in db.data["links"]:
+            # UPDATE: same token/URL reuse — button/link bilkul nahi badalta, sirf peeche ka content badalta hai
+            old_ids = db.data["links"][old_token].get("ids") or []
+            db.data["links"][old_token]["ids"] = [sent.id]
+            db.data["links"][old_token]["time"] = int(time.time())
+            token = old_token
+            if old_ids:   # purani (ab-stale) file storage channel se hata do
+                try:
+                    await bot.delete_messages(db.sid, old_ids)
+                except Exception as e:
+                    print("[UPLOADER] old file cleanup failed:", repr(e))
+        else:
+            token = new_token()
+            db.data["links"][token] = {"ids": [sent.id], "secure": False, "timer": LINK_TIMER_MIN * 60, "time": int(time.time())}
+
         # sirf URL nahi — size/duration/resolution/naam/time sab database.json me store, baad me kabhi bhi kaam aa sakta hai
         entry["links"][quality] = {
             "url": "https://t.me/%s?start=%s" % (bot.me.username, token),
+            "token": token,
             "size": getattr(getattr(sent, "video", None), "file_size", None) or os.path.getsize(final),
             "duration": int(p["dur"]),
             "width": p["w"],
@@ -776,8 +825,23 @@ async def process(bot, user, msg):
         tr.touched.add(key)
         db.dirty = True
         await db.save(bot)
-        await tr.clear()     # progress line hat gayi, nayi quality ka button lag gaya
-        await notify(bot, "✅ Episode %s %s post ho gaya." % (key, quality))
+
+        if is_update and entry.get("thumb") and entry.get("post"):   # episode update -> thumbnail database se dobara fresh laga do
+            try:
+                await bot.edit_message_media(OUTPUT_CHANNEL, entry["post"],
+                                             InputMediaPhoto(entry["thumb"], caption=post_text(entry, key)),
+                                             reply_markup=post_markup(entry))
+                entry["frame_thumb"] = False
+                db.dirty = True
+            except Exception as e:
+                if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
+                    print("[UPLOADER] update thumb refresh failed:", repr(e))
+
+        await tr.clear()     # progress line hat gayi, button lag gaya
+        if is_update:
+            await notify(bot, "🔄 Episode %s %s UPDATE ho gaya (re-upload tha) — link same hai, content replace ho gaya." % (key, quality))
+        else:
+            await notify(bot, "✅ Episode %s %s post ho gaya." % (key, quality))
     except Exception:
         await tr.rollback()
         raise
@@ -823,6 +887,14 @@ async def start_userbot(bot):
 
     src_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & (filters.video | filters.document)
     user.add_handler(MessageHandler(on_src, src_f))
+
+    async def on_announce(_, m):
+        if ANNOUNCE_WATCH and m.text:
+            asyncio.create_task(announce_from_source(bot, m.text))
+
+    ann_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & filters.text
+    user.add_handler(MessageHandler(on_announce, ann_f))
+
     asyncio.create_task(worker(bot, user))
     print("[UPLOADER] userbot online, watching", SOURCE_CHANNEL)
     await notify(bot, "✅ Auto uploader chalu hai. Source: %s" % SOURCE_CHANNEL)
