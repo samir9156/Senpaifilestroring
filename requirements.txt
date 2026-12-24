@@ -3,4 +3,3 @@ tgcrypto
 pyromod==1.5
 requests
 pillow
-faster-whisper
