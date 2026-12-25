@@ -610,12 +610,13 @@ class Tracker:
         """Upload fail/cancel ho gaya aur post me koi quality nahi hai -> khali post delete."""
         k, self.created = self.created, None
         entry = U()["eps"].get(k) if k else None
-        if entry and entry.get("post") and not entry["links"]:
+        if entry and (entry.get("post") or entry.get("header")) and not entry["links"]:
             try:
-                await self.bot.delete_messages(OUTPUT_CHANNEL, entry["post"])
+                await self.bot.delete_messages(OUTPUT_CHANNEL, [i for i in (entry.get("header"), entry.get("post")) if i])
             except Exception as e:
                 print("[UPLOADER] rollback delete failed:", repr(e))
             entry["post"] = None
+            entry["header"] = None
             entry["frame_thumb"] = False
             db.dirty = True
 
@@ -793,6 +794,11 @@ async def process(bot, user, msg):
         # ── output post: pehli verified quality par naya post COMPULSORY banta hai (progress ke saath) ──
         if not entry.get("post"):
             photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
+            if not entry.get("header"):   # post ke upar "Episode N -" wala message
+                hdr = await bot.send_message(OUTPUT_CHANNEL, "<b>Episode %s -</b>" % key)
+                entry["header"] = hdr.id
+                tr.created = key
+                db.dirty = True
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
                                         caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
                                         reply_markup=post_markup(entry))
@@ -1014,6 +1020,7 @@ async def resetposts(c, m):
     n = 0
     for e in U()["eps"].values():
         e["post"] = None
+        e["header"] = None
         e["links"] = {}
         e["frame_thumb"] = False
         e.pop("trace", None)
