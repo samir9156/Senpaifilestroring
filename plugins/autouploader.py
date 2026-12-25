@@ -315,11 +315,11 @@ def is_silent(path, dur):
     return m.group(1) == "-inf" or float(m.group(1)) < -60
 
 
-def extract_audio_clip(path, out, start_sec, secs=25):
+def extract_audio_clip(path, out, start_sec, secs=25, track=0):
     """Episode ke beech ka ek chota dialogue-wala clip nikalta hai (intro/outro se door, 30% mark —
     wahan background music ke bajaye characters bol rahe hote hain)."""
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path,
-                    "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out], capture_output=True)
+                    "-map", "0:a:%d" % track, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out], capture_output=True)
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
@@ -342,20 +342,39 @@ def _groq_lang_sync(wav):
     return (lang or None), (1.0 if (lang and text) else 0.0)
 
 
+def count_audio_tracks(path):
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
+                        "-of", "csv=p=0", path], capture_output=True, text=True)
+    return max(1, len(r.stdout.split()))
+
+
 async def detect_audio_lang(path, dur, work):
-    """Episode ke beech ka ~25 sec (dialogue wala hissa) audio nikal ke Groq free Whisper API se
-    bhasha pehchanta hai. Return: (language_name ya None, confidence 0/1) — e.g. ('hindi', 1.0)."""
+    """Har audio track ke 4 alag hisson ko check karta hai. Ek bhi clip me REQUIRED_LANG mila to pass.
+    Whisper Hindi ko aksar 'urdu' bolta hai, isliye wo bhi Hindi maana jaata hai."""
     if not GROQ_API_KEY:
         return None, 0.0
-    clip = os.path.join(work, "lang.wav")
-    start = max(0, (dur or 600) * 0.3)
-    if not await asyncio.to_thread(extract_audio_clip, path, clip, start):
+    ok = {REQUIRED_LANG}
+    if REQUIRED_LANG == "hindi":
+        ok.add("urdu")
+    found = []
+    for track in range(await asyncio.to_thread(count_audio_tracks, path)):
+        for i, pos in enumerate((0.3, 0.45, 0.6, 0.75)):
+            clip = os.path.join(work, "lang_%d_%d.wav" % (track, i))
+            if not await asyncio.to_thread(extract_audio_clip, path, clip, (dur or 600) * pos, 25, track):
+                continue
+            try:
+                lang, conf = await asyncio.to_thread(_groq_lang_sync, clip)
+            except Exception as e:
+                print("[UPLOADER] groq lang detect failed:", repr(e))
+                continue
+            print("[UPLOADER] lang: track", track, "pos", pos, "->", lang)
+            if lang and conf > 0:
+                if lang in ok:
+                    return REQUIRED_LANG, 1.0
+                found.append(lang)
+    if len(found) < 2:      # ek hi clip se faisla nahi, skip mat karo
         return None, 0.0
-    try:
-        return await asyncio.to_thread(_groq_lang_sync, clip)
-    except Exception as e:
-        print("[UPLOADER] groq lang detect failed:", repr(e))
-        return None, 0.0
+    return max(set(found), key=found.count), 1.0
 
 
 def grab_frame(path, out, dur):
