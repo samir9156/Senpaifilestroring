@@ -603,6 +603,7 @@ class Tracker:
 
 # ───────────────── main flow ─────────────────
 QUEUE = None
+USER = None     # userbot client (diagnostic /uploader check ke liye)
 ACTIVE = None   # current Tracker — single worker hai, isliye ek waqt me ek hi job active hoti hai
 
 
@@ -649,7 +650,9 @@ async def process(bot, user, msg):
         if not (mime.startswith("video/") or fname.lower().endswith((".mp4", ".mkv"))):
             return
     if media.file_unique_id in cfg["seen"]:
-        return
+        print("[UPLOADER] skip (seen): msg", msg.id, fname)
+        return await notify(bot, "ℹ️ Ye file pehle process ho chuki hai (seen list), skip kiya: %s\n"
+                                  "Trial channel se aayi hui purani files ho to /clearseen chalao." % (fname[:80] or msg.id))
 
     src_text = " ".join(x for x in (msg.caption, fname) if x)
     info = parse_source(src_text)
@@ -880,8 +883,11 @@ async def start_userbot(bot):
         await notify(bot, "❌ Userbot start nahi hua (SESSION_STRING check karo): %s" % e)
         return
     QUEUE = asyncio.Queue()
+    global USER
+    USER = user
 
     async def on_src(_, m):
+        print("[UPLOADER] source msg aaya: id=%s on=%s" % (m.id, U()["on"]))
         if U()["on"]:
             QUEUE.put_nowait(m)
 
@@ -940,11 +946,63 @@ async def setrename(c, m):
 @Client.on_message(filters.command("uploader") & filters.private & admin_f)
 async def uploader_toggle(c, m):
     cfg = U()
-    if len(m.command) > 1 and m.command[1].lower() in ("on", "off"):
-        cfg["on"] = m.command[1].lower() == "on"
+    arg = m.command[1].lower() if len(m.command) > 1 else ""
+    if arg in ("on", "off"):
+        cfg["on"] = arg == "on"
         db.dirty = True
-    await m.reply("🤖 Auto uploader: %s\nEpisodes saved: %d\n\n/uploader on | /uploader off" %
-                  ("ON ✅" if cfg["on"] else "OFF ⛔", len(cfg["eps"])))
+    if arg == "check":
+        lines = ["🔎 <b>Uploader check</b>"]
+        if USER is None:
+            lines.append("❌ Userbot chal hi nahi raha (SESSION_STRING / start error — logs dekho).")
+        else:
+            try:
+                chat = await USER.get_chat(SOURCE_CHANNEL)
+                lines.append("✅ Source: <b>%s</b> (%s)" % (chat.title, SOURCE_CHANNEL))
+                kinds = []
+                async for h in USER.get_chat_history(SOURCE_CHANNEL, limit=3):
+                    kinds.append("%s#%s" % ("video" if h.video else "doc" if h.document else "text" if h.text else "other", h.id))
+                lines.append("   last msgs: %s" % (", ".join(kinds) or "koi nahi dikha"))
+            except Exception as e:
+                lines.append("❌ Source %s userbot se nahi khul raha: %s\n   (string wala account is channel me member hai? ID sahi hai?)" % (SOURCE_CHANNEL, e))
+        try:
+            chat = await c.get_chat(OUTPUT_CHANNEL)
+            me = await c.get_chat_member(OUTPUT_CHANNEL, "me")
+            lines.append("✅ Output: <b>%s</b> (%s) — bot status: %s" % (chat.title, OUTPUT_CHANNEL, me.status.name))
+        except Exception as e:
+            lines.append("❌ Output %s bot se nahi khul raha: %s" % (OUTPUT_CHANNEL, e))
+        return await m.reply("\n".join(lines))
+    await m.reply("🤖 Auto uploader: %s\nSource: %s\nOutput: %s\nEpisodes saved: %d | seen files: %d | queue: %d\n\n"
+                  "/uploader on | off | check\n/clearseen\n/resetposts yes" %
+                  ("ON ✅" if cfg["on"] else "OFF ⛔", SOURCE_CHANNEL, OUTPUT_CHANNEL, len(cfg["eps"]), len(cfg["seen"]),
+                   QUEUE.qsize() if QUEUE else 0))
+
+
+@Client.on_message(filters.command("clearseen") & filters.private & admin_f)
+async def clearseen(c, m):
+    n = len(U()["seen"])
+    U()["seen"] = []
+    db.dirty = True
+    await m.reply("🧹 Seen list saaf (%d entries). Ab purani/trial files bhi dobara process hongi." % n)
+
+
+@Client.on_message(filters.command("resetposts") & filters.private & admin_f)
+async def resetposts(c, m):
+    """Trial channel se real channel switch karne ke baad: purane post-id/links bhool jao (thumb, naam-template,
+    title, season, alias safe rehte hain). Storage ki files delete nahi hoti."""
+    if len(m.command) < 2 or m.command[1].lower() != "yes":
+        return await m.reply("⚠️ Ye har episode ke purane post-id aur quality-links bhula dega (thumb/template/alias nahi), "
+                             "taaki naye OUTPUT_CHANNEL me fresh post bane.\nPakka ho to: /resetposts yes")
+    n = 0
+    for e in U()["eps"].values():
+        e["post"] = None
+        e["links"] = {}
+        e["frame_thumb"] = False
+        e.pop("trace", None)
+        n += 1
+    U()["seen"] = []
+    db.dirty = True
+    await db.save(c)
+    await m.reply("✅ %d episodes ke post/links reset + seen list saaf. Ab naye channel se fresh upload honge." % n)
 
 
 @Client.on_message(filters.command("addautothumb") & filters.private & admin_f)
