@@ -22,6 +22,7 @@ from plugins.rename_upload import _make_thumb
 # ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session
 SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # jahan se episodes uthane hain
+SOURCE_INVITE = os.environ.get("SOURCE_INVITE", "").strip()                  # optional: input channel ka join link (t.me/+xxxx) — set ho to ID khud nikal leta hai (SOURCE_CHANNEL ki jagah)
 OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
 LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
@@ -38,7 +39,8 @@ MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # do
 
 # audio language check (Groq free Whisper API se) — galat-language upload rokne ke liye
 AUDIO_LANG_CHECK = os.environ.get("AUDIO_LANG_CHECK", "1").strip() not in ("0", "false", "False")
-REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hindi").strip().lower()     # Whisper language NAME (code nahi): hindi/english/japanese/tamil...
+REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hindi,urdu").strip().lower()  # Whisper language NAME (code nahi), comma se kai: hindi,urdu
+ACCEPT_LANGS = {x.strip() for x in REQUIRED_LANG.split(",") if x.strip()}
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()                   # groq.com se free console key
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo").strip()  # ya "whisper-large-v3"
 
@@ -315,17 +317,33 @@ def is_silent(path, dur):
     return m.group(1) == "-inf" or float(m.group(1)) < -60
 
 
-def extract_audio_clip(path, out, start_sec, secs=25, track=0):
-    """Episode ke beech ka ek chota dialogue-wala clip nikalta hai (intro/outro se door, 30% mark —
-    wahan background music ke bajaye characters bol rahe hote hain)."""
-    subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path,
-                    "-map", "0:a:%d" % track, "-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out], capture_output=True)
+def pick_audio_index(path):
+    """Multi-audio file me Hindi-tagged track dhoondo. Return (audio-relative index ya None, total audio tracks)."""
+    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
+                        "stream=index:stream_tags=language,title", "-of", "json", path], capture_output=True, text=True)
+    try:
+        streams = json.loads(r.stdout).get("streams", [])
+    except Exception:
+        streams = []
+    for n, st in enumerate(streams):
+        tags = st.get("tags") or {}
+        if (tags.get("language") or "").lower() in ("hin", "hi") or "hindi" in (tags.get("title") or "").lower():
+            return n, len(streams)
+    return None, len(streams)
+
+
+def extract_audio_clip(path, out, start_sec, secs=20, a_idx=None):
+    """Episode ke beech ka chota dialogue-wala clip (intro/outro se door)."""
+    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path]
+    if a_idx is not None:
+        cmd += ["-map", "0:a:%d" % a_idx]
+    cmd += ["-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out]
+    subprocess.run(cmd, capture_output=True)
     return os.path.exists(out) and os.path.getsize(out) > 0
 
 
 def _groq_lang_sync(wav):
-    """Groq ka free Whisper-compatible endpoint — clip bhejo, bolti hui bhasha wapas aati hai
-    (poora transcript/dialogue text nahi chahiye, bas detected language)."""
+    """Groq free Whisper endpoint: (detected language name, transcript text)."""
     with open(wav, "rb") as f:
         r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
                            headers={"Authorization": "Bearer %s" % GROQ_API_KEY},
@@ -337,44 +355,38 @@ def _groq_lang_sync(wav):
         raise RuntimeError("groq HTTP %s" % r.status_code)
     if r.status_code != 200:
         raise RuntimeError("groq error: %s" % (d.get("error") or d))
-    lang = (d.get("language") or "").strip().lower()
-    text = (d.get("text") or "").strip()
-    return (lang or None), (1.0 if (lang and text) else 0.0)
-
-
-def count_audio_tracks(path):
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries", "stream=index",
-                        "-of", "csv=p=0", path], capture_output=True, text=True)
-    return max(1, len(r.stdout.split()))
+    return (d.get("language") or "").strip().lower(), (d.get("text") or "").strip()
 
 
 async def detect_audio_lang(path, dur, work):
-    """Har audio track ke 4 alag hisson ko check karta hai. Ek bhi clip me REQUIRED_LANG mila to pass.
-    Whisper Hindi ko aksar 'urdu' bolta hai, isliye wo bhi Hindi maana jaata hai."""
+    """Teen alag jagah (25%/50%/70%) ke clips check karta hai; koi bhi ek clip ACCEPT_LANGS (hindi/urdu) nikle
+    to pass (dub me Hinglish/music se ek clip galat detect ho sakta hai). Sab clips ek hi galat bhasha dikhayein
+    tabhi skip. API fail/rate-limit ho to block nahi karta.
+    Return: (language, confidence 0/1, debug note)"""
     if not GROQ_API_KEY:
-        return None, 0.0
-    ok = {REQUIRED_LANG}
-    if REQUIRED_LANG == "hindi":
-        ok.add("urdu")
-    found = []
-    for track in range(await asyncio.to_thread(count_audio_tracks, path)):
-        for i, pos in enumerate((0.3, 0.45, 0.6, 0.75)):
-            clip = os.path.join(work, "lang_%d_%d.wav" % (track, i))
-            if not await asyncio.to_thread(extract_audio_clip, path, clip, (dur or 600) * pos, 25, track):
-                continue
-            try:
-                lang, conf = await asyncio.to_thread(_groq_lang_sync, clip)
-            except Exception as e:
-                print("[UPLOADER] groq lang detect failed:", repr(e))
-                continue
-            print("[UPLOADER] lang: track", track, "pos", pos, "->", lang)
-            if lang and conf > 0:
-                if lang in ok:
-                    return REQUIRED_LANG, 1.0
-                found.append(lang)
-    if len(found) < 2:      # ek hi clip se faisla nahi, skip mat karo
-        return None, 0.0
-    return max(set(found), key=found.count), 1.0
+        return None, 0.0, "GROQ_API_KEY nahi hai"
+    a_idx, n_tracks = await asyncio.to_thread(pick_audio_index, path)
+    base = dur if dur and dur > 0 else 600
+    got = []
+    for i, frac in enumerate((0.25, 0.5, 0.7)):
+        clip = os.path.join(work, "lang%d.wav" % i)
+        if not await asyncio.to_thread(extract_audio_clip, path, clip, base * frac, 20, a_idx):
+            continue
+        try:
+            lang, text = await asyncio.to_thread(_groq_lang_sync, clip)
+        except Exception as e:
+            print("[UPLOADER] groq lang detect failed:", repr(e))
+            continue
+        got.append((lang, text))
+        if lang in ACCEPT_LANGS:
+            return lang, 1.0, "ok"
+    langs = [l for l, _ in got if l]
+    if not langs:
+        return None, 0.0, "koi clip detect nahi hua"
+    top = max(set(langs), key=langs.count)
+    sample = next((t for _, t in got if t), "")[:90]
+    note = "audio tracks: %d | clips: %s | sunai diya: %s" % (n_tracks, ", ".join(langs), sample or "-")
+    return top, 1.0, note
 
 
 def grab_frame(path, out, dur):
@@ -610,13 +622,12 @@ class Tracker:
         """Upload fail/cancel ho gaya aur post me koi quality nahi hai -> khali post delete."""
         k, self.created = self.created, None
         entry = U()["eps"].get(k) if k else None
-        if entry and (entry.get("post") or entry.get("header")) and not entry["links"]:
+        if entry and entry.get("post") and not entry["links"]:
             try:
-                await self.bot.delete_messages(OUTPUT_CHANNEL, [i for i in (entry.get("header"), entry.get("post")) if i])
+                await self.bot.delete_messages(OUTPUT_CHANNEL, entry["post"])
             except Exception as e:
                 print("[UPLOADER] rollback delete failed:", repr(e))
             entry["post"] = None
-            entry["header"] = None
             entry["frame_thumb"] = False
             db.dirty = True
 
@@ -674,7 +685,7 @@ async def process(bot, user, msg):
         return await notify(bot, "ℹ️ Ye file pehle process ho chuki hai (seen list), skip kiya: %s\n"
                                   "Trial channel se aayi hui purani files ho to /clearseen chalao." % (fname[:80] or msg.id))
 
-    src_text = " ".join(x for x in (msg.caption, fname) if x)
+    src_text = msg.caption if (msg.caption and fname and fname in msg.caption) else " ".join(x for x in (msg.caption, fname) if x)
     info = parse_source(src_text)
     pre_key = pre_resolve(info)
 
@@ -710,10 +721,10 @@ async def process(bot, user, msg):
         # ── audio language check (Whisper se, "Hindi #Official" galat na nikal jaaye) ──
         audio_lang, audio_conf = (None, 0.0)
         if AUDIO_LANG_CHECK:
-            audio_lang, audio_conf = await detect_audio_lang(path, p["dur"], work)
-            if audio_lang and audio_lang != REQUIRED_LANG and audio_conf > 0:
-                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai, <b>%s</b> nahi — skip kiya:\n%s"
-                                          % (audio_lang, REQUIRED_LANG, src_text[:120] or quality))
+            audio_lang, audio_conf, lang_note = await detect_audio_lang(path, p["dur"], work)
+            if audio_lang and audio_lang not in ACCEPT_LANGS and audio_conf > 0:
+                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai, <b>%s</b> nahi — skip kiya:\n%s\n<i>%s</i>"
+                                          % (audio_lang, REQUIRED_LANG, src_text[:120] or quality, lang_note))
 
         # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
         t_ep, sim, terr = await trace_episode(path, p["dur"], work)
@@ -794,11 +805,6 @@ async def process(bot, user, msg):
         # ── output post: pehli verified quality par naya post COMPULSORY banta hai (progress ke saath) ──
         if not entry.get("post"):
             photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
-            if not entry.get("header"):   # post ke upar "Episode N -" wala message
-                hdr = await bot.send_message(OUTPUT_CHANNEL, "<b>Episode %s -</b>" % key)
-                entry["header"] = hdr.id
-                tr.created = key
-                db.dirty = True
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
                                         caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
                                         reply_markup=post_markup(entry))
@@ -892,6 +898,29 @@ async def worker(bot, user):
             QUEUE.task_done()
 
 
+async def resolve_source_from_invite(user, bot):
+    """SOURCE_INVITE (private join link) se channel ID khud nikalta hai; string wala account member nahi hai
+    to link se join bhi kar leta hai. Join-request wale link pe admin approve kare tab tak ruk jata hai."""
+    global SOURCE_CHANNEL
+    if not SOURCE_INVITE:
+        return
+    chat = None
+    try:
+        chat = await user.get_chat(SOURCE_INVITE)       # member hai to full chat (id ke saath) milta hai
+    except Exception as e:
+        print("[UPLOADER] invite get_chat:", repr(e))
+    if chat is None or not hasattr(chat, "id"):         # member nahi -> sirf preview mila, join karo
+        try:
+            chat = await user.join_chat(SOURCE_INVITE)
+        except Exception as e:
+            print("[UPLOADER] invite join failed:", repr(e))
+            await notify(bot, "❌ SOURCE_INVITE se channel join/resolve nahi hua: %s\n"
+                              "(link expire/revoke? ya join-request approval pending hai?)" % e)
+            return
+    SOURCE_CHANNEL = chat.id
+    print("[UPLOADER] SOURCE_INVITE se source mila:", chat.title, chat.id)
+
+
 async def start_userbot(bot):
     global QUEUE
     if not SESSION_STRING:
@@ -903,6 +932,7 @@ async def start_userbot(bot):
         await user.start()
         async for _ in user.get_dialogs():   # peers cache me aa jayein
             pass
+        await resolve_source_from_invite(user, bot)
     except Exception as e:
         print("[UPLOADER] userbot start failed:", repr(e))
         await notify(bot, "❌ Userbot start nahi hua (SESSION_STRING check karo): %s" % e)
@@ -1020,7 +1050,6 @@ async def resetposts(c, m):
     n = 0
     for e in U()["eps"].values():
         e["post"] = None
-        e["header"] = None
         e["links"] = {}
         e["frame_thumb"] = False
         e.pop("trace", None)
