@@ -10,19 +10,16 @@ import zipfile
 import requests
 from pyrogram import Client, filters, StopTransmission
 from pyrogram.errors import FloodWait
-from pyrogram.handlers import MessageHandler
 from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
 import database
-from config import API_ID, API_HASH, ADMIN_ID
+from config import ADMIN_ID
 from database import db
 from helpers import admin_f, new_token, buttons_markup, safe, BUSY
 from plugins.rename_upload import _make_thumb
 
 # ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
-SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session
-SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "-1002008379081"))    # jahan se episodes uthane hain
-SOURCE_INVITE = os.environ.get("SOURCE_INVITE", "").strip()                  # optional: input channel ka join link (t.me/+xxxx) — set ho to ID khud nikal leta hai (SOURCE_CHANNEL ki jagah)
+# Manual mode: episodes seedha bot ke DM me bhejte ho (/todaynaruto), input-channel fetch / SESSION_STRING ab nahi chahiye.
 OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
 LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
@@ -43,13 +40,6 @@ REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hindi,urdu").strip().lower()  #
 ACCEPT_LANGS = {x.strip() for x in REQUIRED_LANG.split(",") if x.strip()}
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()                   # groq.com se free console key
 GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo").strip()  # ya "whisper-large-v3"
-
-# input channel ke text-announcement ("next episode on <date>") ko reword karke output pe daalna
-ANNOUNCE_WATCH = os.environ.get("ANNOUNCE_WATCH", "1").strip() not in ("0", "false", "False")
-ANNOUNCE_TPL = os.environ.get("ANNOUNCE_TPL") or (
-    "🎉 <b>Today's Episodes Are Uploaded</b>\n"
-    "📅 Another Episode Will Be Upload On <b>{date}</b>"
-)
 
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
@@ -634,32 +624,7 @@ class Tracker:
 
 # ───────────────── main flow ─────────────────
 QUEUE = None
-USER = None     # userbot client (diagnostic /uploader check ke liye)
 ACTIVE = None   # current Tracker — single worker hai, isliye ek waqt me ek hi job active hoti hai
-
-
-_MONTHS = ("january", "february", "march", "april", "may", "june", "july", "august", "september",
-           "october", "november", "december", "jan", "feb", "mar", "apr", "jun", "jul", "aug", "sep", "sept", "oct", "nov", "dec")
-_MONTH_RE = "(?:%s)" % "|".join(_MONTHS)
-DATE_RE = re.compile(r"\d{1,2}(?:st|nd|rd|th)?\s+%s(?:\s+\d{2,4})?|%s\s+\d{1,2}(?:st|nd|rd|th)?(?:,?\s+\d{2,4})?"
-                     % (_MONTH_RE, _MONTH_RE), re.I)
-_ANNOUNCE_KW = ("episode", "upload", "update")
-
-
-async def announce_from_source(bot, text):
-    """Input channel ka text announcement ("next episode on 24th December" jaisa kuch) dhoondo,
-    date nikalo, apne style me reword karke output channel pe daal do."""
-    low = text.lower()
-    if not any(k in low for k in _ANNOUNCE_KW):
-        return
-    m = DATE_RE.search(text)
-    if not m:
-        return
-    try:
-        await bot.send_message(OUTPUT_CHANNEL, ANNOUNCE_TPL.format(date=m.group(0).strip()))
-        print("[UPLOADER] announce posted:", m.group(0).strip())
-    except Exception as e:
-        print("[UPLOADER] announce post failed:", repr(e))
 
 
 async def notify(bot, text):
@@ -683,7 +648,7 @@ async def process(bot, user, msg):
     if media.file_unique_id in cfg["seen"]:
         print("[UPLOADER] skip (seen): msg", msg.id, fname)
         return await notify(bot, "ℹ️ Ye file pehle process ho chuki hai (seen list), skip kiya: %s\n"
-                                  "Trial channel se aayi hui purani files ho to /clearseen chalao." % (fname[:80] or msg.id))
+                                  "Dobara process karna ho to /clearseen chalao." % (fname[:80] or msg.id))
 
     src_text = msg.caption if (msg.caption and fname and fname in msg.caption) else " ".join(x for x in (msg.caption, fname) if x)
     info = parse_source(src_text)
@@ -898,67 +863,47 @@ async def worker(bot, user):
             QUEUE.task_done()
 
 
-async def resolve_source_from_invite(user, bot):
-    """SOURCE_INVITE (private join link) se channel ID khud nikalta hai; string wala account member nahi hai
-    to link se join bhi kar leta hai. Join-request wale link pe admin approve kare tab tak ruk jata hai."""
-    global SOURCE_CHANNEL
-    if not SOURCE_INVITE:
-        return
-    chat = None
-    try:
-        chat = await user.get_chat(SOURCE_INVITE)       # member hai to full chat (id ke saath) milta hai
-    except Exception as e:
-        print("[UPLOADER] invite get_chat:", repr(e))
-    if chat is None or not hasattr(chat, "id"):         # member nahi -> sirf preview mila, join karo
-        try:
-            chat = await user.join_chat(SOURCE_INVITE)
-        except Exception as e:
-            print("[UPLOADER] invite join failed:", repr(e))
-            await notify(bot, "❌ SOURCE_INVITE se channel join/resolve nahi hua: %s\n"
-                              "(link expire/revoke? ya join-request approval pending hai?)" % e)
-            return
-    SOURCE_CHANNEL = chat.id
-    print("[UPLOADER] SOURCE_INVITE se source mila:", chat.title, chat.id)
-
-
-async def start_userbot(bot):
+def start_uploader(bot):
+    """Sirf queue + worker. Download bhi bot khud karta hai (admin ne DM me jo file bheji), userbot nahi."""
     global QUEUE
-    if not SESSION_STRING:
-        print("[UPLOADER] SESSION_STRING nahi hai -> auto uploader band.")
+    if QUEUE is None:
+        QUEUE = asyncio.Queue()
+        asyncio.create_task(worker(bot, bot))
+        print("[UPLOADER] manual mode ready — /todaynaruto")
+
+
+def _is_video_msg(m):
+    if m.video:
+        return True
+    d = m.document
+    if not d:
+        return False
+    return (d.mime_type or "").startswith("video/") or (d.file_name or "").lower().endswith((".mp4", ".mkv"))
+
+
+@Client.on_message(filters.command("todaynaruto") & filters.private & admin_f)
+async def todaynaruto(c, m):
+    arg = m.command[1].lower() if len(m.command) > 1 else "on"
+    U()["today"] = arg != "off"
+    db.dirty = True
+    if U()["today"]:
+        await m.reply("📥 <b>Today mode ON</b>\nAb episode files (480p/720p/1080p, jo bhi) seedha yahan bhejo — "
+                      "ek-ek karke queue hongi, process hoke output channel pe post/links bante jayenge.\n"
+                      "Band karne ke liye: /todaynaruto off")
+    else:
+        await m.reply("⛔ Today mode OFF.")
+
+
+# group=-1 + stop_propagation: today mode me bheji gayi video ko store-bot ke baaki handlers na chhedein
+@Client.on_message(filters.private & admin_f & (filters.video | filters.document), group=-1)
+async def today_intake(c, m):
+    if not U().get("today") or QUEUE is None or BUSY.get(m.chat.id) or not _is_video_msg(m):
         return
-    try:
-        user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING,
-                      in_memory=True, max_concurrent_transmissions=MAX_PAR)   # download fast — parallel parts
-        await user.start()
-        async for _ in user.get_dialogs():   # peers cache me aa jayein
-            pass
-        await resolve_source_from_invite(user, bot)
-    except Exception as e:
-        print("[UPLOADER] userbot start failed:", repr(e))
-        await notify(bot, "❌ Userbot start nahi hua (SESSION_STRING check karo): %s" % e)
-        return
-    QUEUE = asyncio.Queue()
-    global USER
-    USER = user
-
-    async def on_src(_, m):
-        print("[UPLOADER] source msg aaya: id=%s on=%s" % (m.id, U()["on"]))
-        if U()["on"]:
-            QUEUE.put_nowait(m)
-
-    src_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & (filters.video | filters.document)
-    user.add_handler(MessageHandler(on_src, src_f))
-
-    async def on_announce(_, m):
-        if ANNOUNCE_WATCH and m.text:
-            asyncio.create_task(announce_from_source(bot, m.text))
-
-    ann_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & filters.text
-    user.add_handler(MessageHandler(on_announce, ann_f))
-
-    asyncio.create_task(worker(bot, user))
-    print("[UPLOADER] userbot online, watching", SOURCE_CHANNEL)
-    await notify(bot, "✅ Auto uploader chalu hai. Source: %s" % SOURCE_CHANNEL)
+    if not U()["on"]:
+        return await m.reply("⛔ Uploader OFF hai (/uploader on).")
+    QUEUE.put_nowait(m)
+    await m.reply("📥 Queue me add (#%d)" % QUEUE.qsize(), quote=True)
+    m.stop_propagation()
 
 
 # ───────────────── admin commands ─────────────────
@@ -1007,18 +952,6 @@ async def uploader_toggle(c, m):
         db.dirty = True
     if arg == "check":
         lines = ["🔎 <b>Uploader check</b>"]
-        if USER is None:
-            lines.append("❌ Userbot chal hi nahi raha (SESSION_STRING / start error — logs dekho).")
-        else:
-            try:
-                chat = await USER.get_chat(SOURCE_CHANNEL)
-                lines.append("✅ Source: <b>%s</b> (%s)" % (chat.title, SOURCE_CHANNEL))
-                kinds = []
-                async for h in USER.get_chat_history(SOURCE_CHANNEL, limit=3):
-                    kinds.append("%s#%s" % ("video" if h.video else "doc" if h.document else "text" if h.text else "other", h.id))
-                lines.append("   last msgs: %s" % (", ".join(kinds) or "koi nahi dikha"))
-            except Exception as e:
-                lines.append("❌ Source %s userbot se nahi khul raha: %s\n   (string wala account is channel me member hai? ID sahi hai?)" % (SOURCE_CHANNEL, e))
         try:
             chat = await c.get_chat(OUTPUT_CHANNEL)
             me = await c.get_chat_member(OUTPUT_CHANNEL, "me")
@@ -1026,10 +959,10 @@ async def uploader_toggle(c, m):
         except Exception as e:
             lines.append("❌ Output %s bot se nahi khul raha: %s" % (OUTPUT_CHANNEL, e))
         return await m.reply("\n".join(lines))
-    await m.reply("🤖 Auto uploader: %s\nSource: %s\nOutput: %s\nEpisodes saved: %d | seen files: %d | queue: %d\n\n"
-                  "/uploader on | off | check\n/clearseen\n/resetposts yes" %
-                  ("ON ✅" if cfg["on"] else "OFF ⛔", SOURCE_CHANNEL, OUTPUT_CHANNEL, len(cfg["eps"]), len(cfg["seen"]),
-                   QUEUE.qsize() if QUEUE else 0))
+    await m.reply("🤖 Auto uploader: %s | Today mode: %s\nOutput: %s\nEpisodes saved: %d | seen files: %d | queue: %d\n\n"
+                  "/todaynaruto (on) | /todaynaruto off\n/uploader on | off | check\n/clearseen\n/resetposts yes" %
+                  ("ON ✅" if cfg["on"] else "OFF ⛔", "ON 📥" if cfg.get("today") else "OFF",
+                   OUTPUT_CHANNEL, len(cfg["eps"]), len(cfg["seen"]), QUEUE.qsize() if QUEUE else 0))
 
 
 @Client.on_message(filters.command("clearseen") & filters.private & admin_f)
@@ -1167,13 +1100,13 @@ async def ul_ctrl(c, cq):
             print("[UPLOADER] ctrl button refresh failed:", repr(e))
 
 
-# ───────── Auto start (main.py edit nahi): db.load ke baad userbot chalu ─────────
+# ───────── Auto start (main.py edit nahi): db.load ke baad queue+worker chalu ─────────
 _orig_load = db.load
 
 
 async def _load_then_start(c):
     await _orig_load(c)
-    asyncio.create_task(start_userbot(c))
+    start_uploader(c)
 
 
 db.load = _load_then_start
