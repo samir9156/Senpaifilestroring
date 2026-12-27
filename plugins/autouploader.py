@@ -13,6 +13,7 @@ import zipfile
 
 import requests
 from pyrogram import Client, filters, raw, StopTransmission
+from pyrogram.handlers import MessageHandler
 from pyrogram.enums import ChatMemberStatus
 from pyrogram.file_id import FileId
 from pyrogram.session import Auth, Session
@@ -31,6 +32,7 @@ OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # ja
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
 LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
 DEFAULT_TITLE = os.environ.get("DEFAULT_TITLE", "Naruto Shippuden").strip()
+EP_HEADER_TPL = os.environ.get("EP_HEADER_TPL", "<b>Episode {ep} -</b>")      # har naye episode-post se pehle ye message (link bhi daal sakte ho)
 
 # trace.moe (episode pehchaan)
 TRACE_API_KEY = os.environ.get("TRACE_API_KEY", "").strip()                 # optional, quota badhane ke liye
@@ -44,6 +46,10 @@ MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # (p
 # speed: string-account se transfer + parallel chunks
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session (optional)
 TRANSFER_MODE = os.environ.get("TRANSFER_MODE", "user").strip().lower()      # user = string account se download/upload, bot = sirf bot se
+
+# source channel watch (optional, SESSION_STRING wale account se — event-driven, turant pakadta hai, "polling" nahi lagti)
+SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "0") or 0)
+SOURCE_INVITE = os.environ.get("SOURCE_INVITE", "").strip()                  # channel ka join link — set ho to ID khud nikal/join leta hai
 DL_PARALLEL = int(os.environ.get("DL_PARALLEL", "8"))                       # download: ek saath kitne 1MB chunk requests
 UL_WORKERS = int(os.environ.get("UL_WORKERS", "8"))                         # upload: parallel workers (pyrogram default 4)
 
@@ -411,7 +417,11 @@ async def trace_episode(path, dur, work):
 
 
 # ───────────────── output channel post + progress ─────────────────
+LAST_EDIT_ERR = ""
+
+
 async def edit_post(bot, entry, key, status=None, quick=False):
+    global LAST_EDIT_ERR
     cap = post_text(entry, key, status)
     for _ in range(2):
         try:
@@ -425,8 +435,41 @@ async def edit_post(bot, entry, key, status=None, quick=False):
             if "MESSAGE_NOT_MODIFIED" in str(e).upper():
                 return True
             print("[UPLOADER] post edit failed:", repr(e))
+            LAST_EDIT_ERR = str(e)
             return False
     return False
+
+
+async def ensure_post_valid(bot, entry, key):
+    """Entry me saved post-id kya SAHI channel ka asli post hai? Trial->real channel switch ya delete hue post ke
+    baad purana id galat message edit kar deta tha / link kahin dikhta nahi tha. Galat ho to fresh post banega."""
+    pid = entry.get("post")
+    if not pid:
+        return
+    chat = entry.get("post_chat")
+    ok, m = False, None
+    if chat is None or chat == OUTPUT_CHANNEL:
+        try:
+            m = await bot.get_messages(OUTPUT_CHANNEL, pid)
+        except Exception as e:
+            print("[UPLOADER] post check fail:", repr(e))
+        if m is not None and not getattr(m, "empty", False):
+            # purani (post_chat-tag ke bina) entry: id collision se bachne ke liye photo + caption me episode number dekho
+            ok = chat == OUTPUT_CHANNEL or bool(m.photo and str(key) in (m.caption or ""))
+    if ok:
+        if chat is None:
+            entry["post_chat"] = OUTPUT_CHANNEL
+            db.dirty = True
+        return
+    keep_links = chat == OUTPUT_CHANNEL      # isi channel ka post delete hua -> links (files) rakho, post dobara bana do
+    entry["post"] = None
+    entry["header"] = None
+    entry["frame_thumb"] = False
+    if not keep_links:
+        entry["links"] = {}
+    db.dirty = True
+    await notify(bot, "ℹ️ Episode %s ka purana post is channel me nahi mila (%s) — fresh post bana raha hoon." %
+                 (key, "links bhi naye se" if not keep_links else "purane links rakhe"))
 
 
 async def refresh_post_photo(bot, key):
@@ -531,7 +574,10 @@ class Tracker:
         for k in list(self.touched):
             entry = U()["eps"].get(k)
             if entry and entry.get("post"):
-                await edit_post(self.bot, entry, k, None)
+                if not await edit_post(self.bot, entry, k, None):
+                    await notify(self.bot, "⚠️ Episode %s ka post edit nahi hua (post id %s): %s\n"
+                                           "Post delete ho gaya ho ya galat channel ka ho to /resetposts yes chalao." %
+                                 (k, entry.get("post"), LAST_EDIT_ERR or "unknown"))
         self.touched.clear()
         if self.ctrl_id:
             try:
@@ -548,10 +594,11 @@ class Tracker:
         entry = U()["eps"].get(k) if k else None
         if entry and entry.get("post") and not entry["links"]:
             try:
-                await self.bot.delete_messages(OUTPUT_CHANNEL, entry["post"])
+                await self.bot.delete_messages(OUTPUT_CHANNEL, [x for x in (entry["post"], entry.get("header")) if x])
             except Exception as e:
                 print("[UPLOADER] rollback delete failed:", repr(e))
             entry["post"] = None
+            entry["header"] = None
             entry["frame_thumb"] = False
             db.dirty = True
 
@@ -569,7 +616,8 @@ async def notify(bot, text):
 
 
 # ───────────────── fast transfer ─────────────────
-USER = None   # string-account client (transfer ke liye), None = bot se hi
+USER = None      # string-account client
+XFER_OK = False  # True = ye account storage channel me admin hai, fast-transfer kar sakta hai
 
 
 def patch_upload_workers():
@@ -691,27 +739,82 @@ async def fetch_file(bot, xfer, msg, dest, progress):
                 print("[UPLOADER] temp copy delete fail:", repr(e))
 
 
+async def resolve_source_from_invite(user, bot):
+    """SOURCE_INVITE (join link) se channel ID khud nikalta hai; member nahi hai to khud join bhi kar leta hai."""
+    global SOURCE_CHANNEL
+    if not SOURCE_INVITE:
+        return
+    chat = None
+    try:
+        chat = await user.get_chat(SOURCE_INVITE)
+    except Exception as e:
+        print("[UPLOADER] invite get_chat:", repr(e))
+    if chat is None or not hasattr(chat, "id"):
+        try:
+            chat = await user.join_chat(SOURCE_INVITE)
+        except Exception as e:
+            print("[UPLOADER] invite join failed:", repr(e))
+            await notify(bot, "❌ SOURCE_INVITE se channel join/resolve nahi hua: %s" % e)
+            return
+    SOURCE_CHANNEL = chat.id
+    print("[UPLOADER] SOURCE_INVITE se source mila:", chat.title, chat.id)
+
+
 async def start_user(bot):
-    """String account (optional). Storage channel me admin hona chahiye, warna bot hi use hota rahega."""
-    global USER
-    if TRANSFER_MODE != "user" or not SESSION_STRING:
-        print("[UPLOADER] transfer: bot (TRANSFER_MODE=%s, SESSION_STRING=%s)" % (TRANSFER_MODE, "set" if SESSION_STRING else "nahi"))
+    """String account (optional) — do alag kaam, dono independent:
+    1) fast transfer (storage channel me admin chahiye)
+    2) source channel watch (sirf member hona kaafi hai) — event-driven, MTProto push se turant pata chalta hai,
+       "har second check" jaisi koi poll loop nahi chalani padti aur na hi kisi waqt tak limited hai."""
+    global USER, XFER_OK
+    if not SESSION_STRING:
+        print("[UPLOADER] SESSION_STRING nahi hai — channel-watch aur fast-transfer dono off, sirf /todaynaruto (manual DM) chalega.")
         return
     try:
         user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING, in_memory=True)
         await user.start()
         async for _ in user.get_dialogs():
             pass
-        me = await user.get_chat_member(db.sid, "me")
-        if me.status not in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR):
-            await user.stop()
-            return await notify(bot, "⚠️ String account storage channel me admin nahi hai — transfer bot se hi hoga (slow). "
-                                     "Account ko storage channel me admin bana do.")
     except Exception as e:
         print("[UPLOADER] string account start fail:", repr(e))
-        return await notify(bot, "⚠️ String account start nahi hua (%s) — transfer bot se hi hoga." % e)
+        return await notify(bot, "⚠️ String account start nahi hua (%s) — sirf /todaynaruto (manual) chalega." % e)
     USER = user
-    await notify(bot, "🚀 Transfer string account se (parallel: download %d, upload %d)." % (DL_PARALLEL, UL_WORKERS))
+
+    if TRANSFER_MODE == "user":
+        try:
+            me = await user.get_chat_member(db.sid, "me")
+            XFER_OK = me.status in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR)
+        except Exception as e:
+            print("[UPLOADER] storage-admin check fail:", repr(e))
+        if not XFER_OK:
+            await notify(bot, "⚠️ String account storage channel me admin nahi hai — transfer bot se hoga (slow). "
+                              "Account ko storage channel me admin bana do.")
+
+    await resolve_source_from_invite(user, bot)
+    if SOURCE_CHANNEL:
+        try:
+            chat = await user.get_chat(SOURCE_CHANNEL)
+            src_f = filters.create(lambda _, __, m: bool(m.chat) and m.chat.id == SOURCE_CHANNEL) & (filters.video | filters.document)
+
+            async def on_channel_file(_, m):
+                print("[UPLOADER] source channel se file: id=%s on=%s" % (m.id, U()["on"]))
+                if U()["on"] and QUEUE is not None:
+                    QUEUE.put_nowait(m)
+
+            user.add_handler(MessageHandler(on_channel_file, src_f))
+            await notify(bot, "👀 Source channel watch ON: <b>%s</b> — ab yahan aane wala har episode turant khud queue hoga "
+                              "(24x7, koi time-window nahi)." % chat.title)
+        except Exception as e:
+            print("[UPLOADER] source watch setup fail:", repr(e))
+            await notify(bot, "⚠️ Source channel watch set nahi hua: %s\n(string account us channel ka member hai? ID/invite sahi hai?)\n"
+                              "Filhal sirf /todaynaruto (manual) se chalega." % e)
+
+    bits = []
+    if XFER_OK:
+        bits.append("transfer 🚀 (dl %d / ul %d)" % (DL_PARALLEL, UL_WORKERS))
+    if SOURCE_CHANNEL:
+        bits.append("channel-watch 👀")
+    if bits:
+        await notify(bot, "✅ String account ready: " + ", ".join(bits))
 
 
 async def process(bot, user, msg):
@@ -742,6 +845,8 @@ async def process(bot, user, msg):
     # NOTE: pehle yahan "quality already post me hai to download hi mat karo" wala early-skip tha.
     # hata diya — ab agar koi episode dobara upload ho (fixed/updated re-upload), usko REPLACE karna hai,
     # ignore nahi. Final decision (naya vs update) precise key+quality resolve hone ke baad niche hoti hai.
+    if pre_key and cfg["eps"].get(pre_key):
+        await ensure_post_valid(bot, cfg["eps"][pre_key], pre_key)
     tr.key = pre_key
 
     work = os.path.join(WORK, str(msg.id))
@@ -791,6 +896,7 @@ async def process(bot, user, msg):
         if t_ep:   # trace.moe ka pura match-data database.json me store — kabhi bhi review kar sako
             entry["trace"] = {"episode": t_ep, "similarity": round(sim, 4), "matched_at": int(time.time())}
             db.dirty = True
+        await ensure_post_valid(bot, entry, key)
         tr.key = key
         old_link = entry["links"].get(quality)   # agar ye quality pehle se post me hai -> ye ek UPDATE/re-upload hai
         is_update = old_link is not None
@@ -839,12 +945,20 @@ async def process(bot, user, msg):
                               % (key, "banner (placeholder)" if placeholder else "video ka frame"))
 
         # ── output post: pehli verified quality par naya post COMPULSORY banta hai (progress ke saath) ──
-        if not entry.get("post"):
+        had_post = bool(entry.get("post"))
+        if not had_post:
             photo = entry["thumb"] if use_thumb else frame_jpg   # yahan photo kabhi None nahi hota
+            hdr = None
+            try:   # post se pehle "Episode 406 -" (bold) wala message
+                hdr = await bot.send_message(OUTPUT_CHANNEL, EP_HEADER_TPL.replace("{ep}", str(key)))
+            except Exception as e:
+                print("[UPLOADER] header msg fail:", repr(e))
             post = await bot.send_photo(OUTPUT_CHANNEL, photo,
                                         caption=post_text(entry, key, status_line(quality, 50, tr.start, "upload", 0.0)),
                                         reply_markup=post_markup(entry))
             entry["post"] = post.id
+            entry["post_chat"] = OUTPUT_CHANNEL
+            entry["header"] = hdr.id if hdr else None
             entry["frame_thumb"] = not use_thumb
             tr.created = key
             tr.touched.add(key)
@@ -917,7 +1031,11 @@ async def process(bot, user, msg):
         if is_update:
             await notify(bot, "🔄 Episode %s %s UPDATE ho gaya (re-upload tha) — link same hai, content replace ho gaya." % (key, quality))
         else:
-            await notify(bot, "✅ Episode %s %s post ho gaya." % (key, quality))
+            if had_post:
+                await notify(bot, "➕ Episode %s %s ka link pehle wale post me jod diya. Ab qualities: %s" %
+                             (key, quality, ", ".join(qlabel(q) for q in sorted(entry["links"], key=lambda q: int(q[:-1])))))
+            else:
+                await notify(bot, "✅ Episode %s %s — naya post ban gaya." % (key, quality))
     except Exception:
         await tr.rollback()
         raise
@@ -932,7 +1050,7 @@ async def worker(bot, user):
     while True:
         msg = await QUEUE.get()
         try:
-            await process(bot, USER or user, msg)
+            await process(bot, USER if (USER and XFER_OK) else user, msg)
         except Exception as e:
             print("[UPLOADER] error:", repr(e))
             await notify(bot, "❌ Auto upload error: %s" % e)
@@ -1028,7 +1146,8 @@ async def uploader_toggle(c, m):
         cfg["on"] = arg == "on"
         db.dirty = True
     if arg == "check":
-        lines = ["🔎 <b>Uploader check</b>", "Transfer: %s" % ("string account 🚀" if USER else "bot")]
+        lines = ["🔎 <b>Uploader check</b>", "Transfer: %s" % ("string account 🚀" if XFER_OK else "bot"),
+                "Source watch: %s" % ("ON 👀 (%s)" % SOURCE_CHANNEL if SOURCE_CHANNEL else "OFF (SOURCE_CHANNEL/SOURCE_INVITE set nahi)")]
         try:
             chat = await c.get_chat(OUTPUT_CHANNEL)
             me = await c.get_chat_member(OUTPUT_CHANNEL, "me")
@@ -1042,32 +1161,42 @@ async def uploader_toggle(c, m):
                    OUTPUT_CHANNEL, len(cfg["eps"]), len(cfg["seen"]), QUEUE.qsize() if QUEUE else 0))
 
 
-@Client.on_message(filters.command("clearseen") & filters.private & admin_f)
-async def clearseen(c, m):
-    n = len(U()["seen"])
-    U()["seen"] = []
-    db.dirty = True
-    await m.reply("🧹 Seen list saaf (%d entries). Ab purani/trial files bhi dobara process hongi." % n)
-
-
-@Client.on_message(filters.command("resetposts") & filters.private & admin_f)
-async def resetposts(c, m):
-    """Trial channel se real channel switch karne ke baad: purane post-id/links bhool jao (thumb, naam-template,
-    title, season, alias safe rehte hain). Storage ki files delete nahi hoti."""
-    if len(m.command) < 2 or m.command[1].lower() != "yes":
-        return await m.reply("⚠️ Ye har episode ke purane post-id aur quality-links bhula dega (thumb/template/alias nahi), "
-                             "taaki naye OUTPUT_CHANNEL me fresh post bane.\nPakka ho to: /resetposts yes")
+async def _reset_posts_and_seen():
+    """Har episode ka post-id/quality-links bhula do (thumb, naam-template, title, season, alias safe rehte hain)
+    + seen-list saaf. Storage ki files delete nahi hoti. Return: kitne episodes reset hue."""
     n = 0
     for e in U()["eps"].values():
         e["post"] = None
+        e["header"] = None
+        e.pop("post_chat", None)
         e["links"] = {}
         e["frame_thumb"] = False
         e.pop("trace", None)
         n += 1
     U()["seen"] = []
     db.dirty = True
+    return n
+
+
+@Client.on_message(filters.command("clearseen") & filters.private & admin_f)
+async def clearseen(c, m):
+    """NOTE: ab ye sirf seen-list clear nahi karta — har episode ke post-id/quality-links bhi reset karta hai
+    (purana /resetposts wala kaam bhi), taaki stale post kabhi edit na ho. Thumb/naam-template/alias safe rehte hain."""
+    n = await _reset_posts_and_seen()
     await db.save(c)
-    await m.reply("✅ %d episodes ke post/links reset + seen list saaf. Ab naye channel se fresh upload honge." % n)
+    await m.reply("🧹 Seen-list saaf + %d episodes ke post/links reset. Sab files dobara process hongi, "
+                 "naye post banenge." % n)
+
+
+@Client.on_message(filters.command("resetposts") & filters.private & admin_f)
+async def resetposts(c, m):
+    """/clearseen jaisa hi (alias) — purana naam abhi bhi kaam kare isliye rakha hai."""
+    if len(m.command) < 2 or m.command[1].lower() != "yes":
+        return await m.reply("⚠️ Ye har episode ke purane post-id aur quality-links bhula dega (thumb/template/alias nahi).\n"
+                             "(/clearseen bhi ab yahi karta hai, bina confirm ke.) Pakka ho to: /resetposts yes")
+    n = await _reset_posts_and_seen()
+    await db.save(c)
+    await m.reply("✅ %d episodes ke post/links reset + seen list saaf." % n)
 
 
 @Client.on_message(filters.command("addautothumb") & filters.private & admin_f)
