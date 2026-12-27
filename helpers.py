@@ -391,6 +391,14 @@ ADMIN_CMDS = [
     BotCommand("setlastmessage", "Set message shown after files"),
     BotCommand("setgreeting", "Set greeting for normal /start"),
     BotCommand("clearmessage", "Remove first / last / greeting message"),
+    BotCommand("todaynaruto", "Manual mode: send episode files here to queue them"),
+    BotCommand("uploader", "Auto uploader: on / off / check status"),
+    BotCommand("setcaption", "Set output-channel post caption template"),
+    BotCommand("setrenameformat", "Set uploaded file rename template"),
+    BotCommand("addautothumb", "Save one episode's thumbnail"),
+    BotCommand("addbulkthumbs", "Save many episodes' thumbnails via ZIP"),
+    BotCommand("clearseen", "Reset seen-files list + all post/links"),
+    BotCommand("resetposts", "Same as /clearseen (old name, needs 'yes')"),
 ]
 OWNER_CMDS = ADMIN_CMDS + [
     BotCommand("addauthedit", "Make a user admin"),
