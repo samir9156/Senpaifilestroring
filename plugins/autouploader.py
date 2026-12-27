@@ -1,25 +1,32 @@
 import asyncio
+import collections
+import inspect
 import json
+import math
 import os
 import re
 import shutil
 import subprocess
+import textwrap
 import time
 import zipfile
 
 import requests
-from pyrogram import Client, filters, StopTransmission
+from pyrogram import Client, filters, raw, StopTransmission
+from pyrogram.enums import ChatMemberStatus
+from pyrogram.file_id import FileId
+from pyrogram.session import Auth, Session
 from pyrogram.errors import FloodWait
 from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
 import database
-from config import ADMIN_ID
+from config import API_ID, API_HASH, ADMIN_ID
 from database import db
 from helpers import admin_f, new_token, buttons_markup, safe, BUSY
 from plugins.rename_upload import _make_thumb
 
 # ───────── Settings (sirf env se, store bot ki config.py ko chedna nahi padta) ─────────
-# Manual mode: episodes seedha bot ke DM me bhejte ho (/todaynaruto), input-channel fetch / SESSION_STRING ab nahi chahiye.
+# Manual mode: episodes seedha bot ke DM me bhejte ho (/todaynaruto). SESSION_STRING sirf fast download/upload ke liye (optional).
 OUTPUT_CHANNEL = int(os.environ.get("OUTPUT_CHANNEL", "-1002527066036"))    # jahan post karna hai
 MAIN_LINK = os.environ.get("MAIN_LINK", "https://t.me/SenpaiAnimess").strip()
 LINK_TIMER_MIN = int(os.environ.get("LINK_TIMER_MIN", "60"))                # user ko file milne ke baad auto-delete (minutes)
@@ -32,14 +39,13 @@ TRACE_MATCH = os.environ.get("TRACE_MATCH", "shippu").strip().lower()       # an
 TRACE_ANILIST_ID = int(os.environ.get("TRACE_ANILIST_ID", "1735"))          # Naruto Shippuden (anilist)
 MIN_EP_SECONDS = int(os.environ.get("MIN_EP_SECONDS", "600"))               # isse chhote video episode nahi maane jate
 PROGRESS_EVERY = int(os.environ.get("PROGRESS_EVERY", "12"))                # output post progress edit gap (sec)
-MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # download/upload parallel connections (speed)
+MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # (pyrogram me ye sirf "kitni files ek saath" hai, ek file ki speed nahi badhata)
 
-# audio language check (Groq free Whisper API se) — galat-language upload rokne ke liye
-AUDIO_LANG_CHECK = os.environ.get("AUDIO_LANG_CHECK", "1").strip() not in ("0", "false", "False")
-REQUIRED_LANG = os.environ.get("REQUIRED_LANG", "hindi,urdu").strip().lower()  # Whisper language NAME (code nahi), comma se kai: hindi,urdu
-ACCEPT_LANGS = {x.strip() for x in REQUIRED_LANG.split(",") if x.strip()}
-GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()                   # groq.com se free console key
-GROQ_MODEL = os.environ.get("GROQ_MODEL", "whisper-large-v3-turbo").strip()  # ya "whisper-large-v3"
+# speed: string-account se transfer + parallel chunks
+SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session (optional)
+TRANSFER_MODE = os.environ.get("TRANSFER_MODE", "user").strip().lower()      # user = string account se download/upload, bot = sirf bot se
+DL_PARALLEL = int(os.environ.get("DL_PARALLEL", "8"))                       # download: ek saath kitne 1MB chunk requests
+UL_WORKERS = int(os.environ.get("UL_WORKERS", "8"))                         # upload: parallel workers (pyrogram default 4)
 
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
@@ -307,78 +313,6 @@ def is_silent(path, dur):
     return m.group(1) == "-inf" or float(m.group(1)) < -60
 
 
-def pick_audio_index(path):
-    """Multi-audio file me Hindi-tagged track dhoondo. Return (audio-relative index ya None, total audio tracks)."""
-    r = subprocess.run(["ffprobe", "-v", "error", "-select_streams", "a", "-show_entries",
-                        "stream=index:stream_tags=language,title", "-of", "json", path], capture_output=True, text=True)
-    try:
-        streams = json.loads(r.stdout).get("streams", [])
-    except Exception:
-        streams = []
-    for n, st in enumerate(streams):
-        tags = st.get("tags") or {}
-        if (tags.get("language") or "").lower() in ("hin", "hi") or "hindi" in (tags.get("title") or "").lower():
-            return n, len(streams)
-    return None, len(streams)
-
-
-def extract_audio_clip(path, out, start_sec, secs=20, a_idx=None):
-    """Episode ke beech ka chota dialogue-wala clip (intro/outro se door)."""
-    cmd = ["ffmpeg", "-y", "-v", "error", "-ss", str(max(0, start_sec)), "-t", str(secs), "-i", path]
-    if a_idx is not None:
-        cmd += ["-map", "0:a:%d" % a_idx]
-    cmd += ["-vn", "-ar", "16000", "-ac", "1", "-f", "wav", out]
-    subprocess.run(cmd, capture_output=True)
-    return os.path.exists(out) and os.path.getsize(out) > 0
-
-
-def _groq_lang_sync(wav):
-    """Groq free Whisper endpoint: (detected language name, transcript text)."""
-    with open(wav, "rb") as f:
-        r = requests.post("https://api.groq.com/openai/v1/audio/transcriptions",
-                           headers={"Authorization": "Bearer %s" % GROQ_API_KEY},
-                           data={"model": GROQ_MODEL, "response_format": "verbose_json"},
-                           files={"file": ("clip.wav", f, "audio/wav")}, timeout=60)
-    try:
-        d = r.json()
-    except Exception:
-        raise RuntimeError("groq HTTP %s" % r.status_code)
-    if r.status_code != 200:
-        raise RuntimeError("groq error: %s" % (d.get("error") or d))
-    return (d.get("language") or "").strip().lower(), (d.get("text") or "").strip()
-
-
-async def detect_audio_lang(path, dur, work):
-    """Teen alag jagah (25%/50%/70%) ke clips check karta hai; koi bhi ek clip ACCEPT_LANGS (hindi/urdu) nikle
-    to pass (dub me Hinglish/music se ek clip galat detect ho sakta hai). Sab clips ek hi galat bhasha dikhayein
-    tabhi skip. API fail/rate-limit ho to block nahi karta.
-    Return: (language, confidence 0/1, debug note)"""
-    if not GROQ_API_KEY:
-        return None, 0.0, "GROQ_API_KEY nahi hai"
-    a_idx, n_tracks = await asyncio.to_thread(pick_audio_index, path)
-    base = dur if dur and dur > 0 else 600
-    got = []
-    for i, frac in enumerate((0.25, 0.5, 0.7)):
-        clip = os.path.join(work, "lang%d.wav" % i)
-        if not await asyncio.to_thread(extract_audio_clip, path, clip, base * frac, 20, a_idx):
-            continue
-        try:
-            lang, text = await asyncio.to_thread(_groq_lang_sync, clip)
-        except Exception as e:
-            print("[UPLOADER] groq lang detect failed:", repr(e))
-            continue
-        got.append((lang, text))
-        if lang in ACCEPT_LANGS:
-            return lang, 1.0, "ok"
-    langs = [l for l, _ in got if l]
-    if not langs:
-        return None, 0.0, "koi clip detect nahi hua"
-    top = max(set(langs), key=langs.count)
-    sample = next((t for _, t in got if t), "")[:90]
-    note = "audio tracks: %d | clips: %s | sunai diya: %s" % (n_tracks, ", ".join(langs), sample or "-")
-    return top, 1.0, note
-
-
 def grab_frame(path, out, dur):
     subprocess.run(["ffmpeg", "-y", "-v", "error", "-ss", str(min(30, dur / 3 if dur else 5)), "-i", path,
                     "-frames:v", "1", out], capture_output=True)
@@ -634,6 +568,152 @@ async def notify(bot, text):
         print("[UPLOADER] notify failed:", repr(e))
 
 
+# ───────────────── fast transfer ─────────────────
+USER = None   # string-account client (transfer ke liye), None = bot se hi
+
+
+def patch_upload_workers():
+    """Pyrogram 2.0.106 ka save_file 4 parallel workers se upload karta hai (hard-coded). Usi function ki asli
+    source me sirf ye number badal ke (UL_WORKERS) Client.save_file replace karte hain; kuch na mile to skip."""
+    try:
+        from pyrogram.methods.advanced import save_file as sf
+        src = textwrap.dedent(inspect.getsource(sf.SaveFile.save_file))
+        old = "workers_count = 4 if is_big else 1"
+        if old not in src:
+            print("[UPLOADER] upload patch skip: pyrogram source badla hua hai")
+            return
+        ns = dict(vars(sf))
+        exec(compile(src.replace(old, "workers_count = %d if is_big else 1" % UL_WORKERS), "<fast_save_file>", "exec"), ns)
+        Client.save_file = ns["save_file"]
+        print("[UPLOADER] upload workers: 4 ->", UL_WORKERS)
+    except Exception as e:
+        print("[UPLOADER] upload patch skip:", repr(e))
+
+
+patch_upload_workers()
+
+
+async def _windowed_write(fp, fetch, total, size, par, progress):
+    """Chunks ko order me likhta hai, par ek saath `par` requests udaan me rakhta hai (bounded memory:
+    pause/cancel par naye requests nahi nikalte). Return bytes written."""
+    window = collections.deque()
+    nxt = got = 0
+    try:
+        for _ in range(total):
+            while nxt < total and len(window) < par:
+                window.append(asyncio.create_task(fetch(nxt)))
+                nxt += 1
+            data = await window.popleft()
+            fp.write(data)
+            got += len(data)
+            if progress:
+                await progress(min(got, size), size)
+        return got
+    finally:
+        for t in window:
+            t.cancel()
+        await asyncio.gather(*window, return_exceptions=True)
+
+
+async def fast_download(client, media, dest, progress=None, par=None):
+    """Pyrogram ka get_file ek-ek 1MB chunk serial mangta hai (speed = 1MB / ping). Yahan wahi GetFile requests
+    parallel bheji jati hain. Cancel par None, fail par Exception (caller default download par fallback karta hai)."""
+    par = par or DL_PARALLEL
+    fid = FileId.decode(media.file_id)
+    size = int(getattr(media, "file_size", 0) or 0)
+    if size <= 0:
+        raise RuntimeError("file size unknown")
+    location = raw.types.InputDocumentFileLocation(id=fid.media_id, access_hash=fid.access_hash,
+                                                   file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
+    test_mode = await client.storage.test_mode()
+    home_dc = await client.storage.dc_id()
+    session = Session(client, fid.dc_id,
+                      await Auth(client, fid.dc_id, test_mode).create() if fid.dc_id != home_dc
+                      else await client.storage.auth_key(),
+                      test_mode, is_media=True)
+    chunk = 1024 * 1024
+
+    async def fetch(i):
+        r = await session.invoke(raw.functions.upload.GetFile(location=location, offset=i * chunk, limit=chunk),
+                                 sleep_threshold=30)
+        if not isinstance(r, raw.types.upload.File):
+            raise RuntimeError("CDN redirect — fast path nahi")
+        return r.bytes
+
+    started = False
+    try:
+        await session.start()
+        started = True
+        if fid.dc_id != home_dc:
+            exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=fid.dc_id))
+            await session.invoke(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
+        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+        with open(dest, "wb") as fp:
+            got = await _windowed_write(fp, fetch, math.ceil(size / chunk), size, par, progress)
+        if got != size:
+            raise RuntimeError("size mismatch %d/%d" % (got, size))
+        return dest
+    except StopTransmission:
+        if os.path.exists(dest):
+            os.remove(dest)
+        return None
+    finally:
+        if started:
+            try:
+                await session.stop()
+            except Exception:
+                pass
+
+
+async def fetch_file(bot, xfer, msg, dest, progress):
+    """Admin ne jo file bot ko DM me bheji use download karo. xfer = string account ho to: bot pehle usse storage
+    channel me server-side copy karta hai (koi upload nahi, turant), string account wahan se download karta hai,
+    phir temp copy delete. Kuch bhi fail ho to bot se hi download (fallback)."""
+    src_client, src_media, target, tmp = bot, (msg.video or msg.document), msg, None
+    try:
+        if xfer is not bot:
+            try:
+                tmp = await bot.copy_message(db.sid, msg.chat.id, msg.id)
+                um = await xfer.get_messages(db.sid, tmp.id)
+                src_client, src_media, target = xfer, (um.video or um.document), um
+            except Exception as e:
+                print("[UPLOADER] string-account download setup fail, bot se kar raha hoon:", repr(e))
+        try:
+            return await fast_download(src_client, src_media, dest, progress)
+        except Exception as e:
+            print("[UPLOADER] fast download fail -> pyrogram default:", repr(e))
+            return await src_client.download_media(target, file_name=dest, progress=progress)
+    finally:
+        if tmp is not None:
+            try:
+                await bot.delete_messages(db.sid, tmp.id)
+            except Exception as e:
+                print("[UPLOADER] temp copy delete fail:", repr(e))
+
+
+async def start_user(bot):
+    """String account (optional). Storage channel me admin hona chahiye, warna bot hi use hota rahega."""
+    global USER
+    if TRANSFER_MODE != "user" or not SESSION_STRING:
+        print("[UPLOADER] transfer: bot (TRANSFER_MODE=%s, SESSION_STRING=%s)" % (TRANSFER_MODE, "set" if SESSION_STRING else "nahi"))
+        return
+    try:
+        user = Client("uploader_user", api_id=API_ID, api_hash=API_HASH, session_string=SESSION_STRING, in_memory=True)
+        await user.start()
+        async for _ in user.get_dialogs():
+            pass
+        me = await user.get_chat_member(db.sid, "me")
+        if me.status not in (ChatMemberStatus.OWNER, ChatMemberStatus.ADMINISTRATOR):
+            await user.stop()
+            return await notify(bot, "⚠️ String account storage channel me admin nahi hai — transfer bot se hi hoga (slow). "
+                                     "Account ko storage channel me admin bana do.")
+    except Exception as e:
+        print("[UPLOADER] string account start fail:", repr(e))
+        return await notify(bot, "⚠️ String account start nahi hua (%s) — transfer bot se hi hoga." % e)
+    USER = user
+    await notify(bot, "🚀 Transfer string account se (parallel: download %d, upload %d)." % (DL_PARALLEL, UL_WORKERS))
+
+
 async def process(bot, user, msg):
     global ACTIVE
     cfg = U()
@@ -668,8 +748,7 @@ async def process(bot, user, msg):
     os.makedirs(work, exist_ok=True)
     try:
         await tr.start_ctrl(src_text[:80] or fname or "video")   # admin DM control panel — pehle hi tick se live
-        path = await user.download_media(msg, file_name=os.path.join(work, "src_" + (fname or "video.mp4")),
-                                         progress=tr.on_download)
+        path = await fetch_file(bot, user, msg, os.path.join(work, "src_" + (fname or "video.mp4")), tr.on_download)
         if path is None:   # admin ne Cancel dabaya download ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
             return await tr.rollback()
@@ -682,14 +761,6 @@ async def process(bot, user, msg):
             return await notify(bot, "🔇 %s me audio hai hi nahi, skip kiya." % (src_text[:60] or "Video"))
         if await asyncio.to_thread(is_silent, path, p["dur"]):
             return await notify(bot, "🔇 %s %s mute/silent hai, skip kiya. Source se fixed aayega to utha lunga." % (src_text[:60], quality))
-
-        # ── audio language check (Whisper se, "Hindi #Official" galat na nikal jaaye) ──
-        audio_lang, audio_conf = (None, 0.0)
-        if AUDIO_LANG_CHECK:
-            audio_lang, audio_conf, lang_note = await detect_audio_lang(path, p["dur"], work)
-            if audio_lang and audio_lang not in ACCEPT_LANGS and audio_conf > 0:
-                return await notify(bot, "🌐 Audio <b>%s</b> lag raha hai, <b>%s</b> nahi — skip kiya:\n%s\n<i>%s</i>"
-                                          % (audio_lang, REQUIRED_LANG, src_text[:120] or quality, lang_note))
 
         # ── episode pehchaan: trace.moe (beech ka scene), nahi to naam se ──
         t_ep, sim, terr = await trace_episode(path, p["dur"], work)
@@ -782,10 +853,18 @@ async def process(bot, user, msg):
         # ── storage me upload (isi se genlink banta hai) ──
         await notify(bot, "⬆️ Upload: %s" % name)
         cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
-        sent = await bot.send_video(db.sid, final, caption=cap_file, file_name=name,
-                                    thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip — Telegram apna default laga lega; POST photo (neeche) alag hai aur hamesha banti hai
-                                    duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
-                                    progress=tr.on_upload)
+        up_kwargs = dict(caption=cap_file, file_name=name,
+                         thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip; POST photo alag hai aur hamesha banti hai
+                         duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
+                         progress=tr.on_upload)
+        try:
+            sent = await user.send_video(db.sid, final, **up_kwargs)
+        except Exception as e:
+            if user is bot:
+                raise
+            print("[UPLOADER] string account upload fail, bot se retry:", repr(e))
+            await notify(bot, "⚠️ String account se upload fail (%s) — bot se kar raha hoon." % e)
+            sent = await bot.send_video(db.sid, final, **up_kwargs)
         if sent is None:   # admin ne Cancel dabaya upload ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
             return await tr.rollback()
@@ -816,8 +895,6 @@ async def process(bot, user, msg):
             "height": p["h"],
             "name": name,
             "uploaded_at": int(time.time()),
-            "audio_lang": audio_lang,
-            "audio_lang_conf": round(audio_conf, 3),
         }
         cfg["seen"] = (cfg["seen"] + [media.file_unique_id])[-500:]
         tr.created = None
@@ -855,7 +932,7 @@ async def worker(bot, user):
     while True:
         msg = await QUEUE.get()
         try:
-            await process(bot, user, msg)
+            await process(bot, USER or user, msg)
         except Exception as e:
             print("[UPLOADER] error:", repr(e))
             await notify(bot, "❌ Auto upload error: %s" % e)
@@ -951,7 +1028,7 @@ async def uploader_toggle(c, m):
         cfg["on"] = arg == "on"
         db.dirty = True
     if arg == "check":
-        lines = ["🔎 <b>Uploader check</b>"]
+        lines = ["🔎 <b>Uploader check</b>", "Transfer: %s" % ("string account 🚀" if USER else "bot")]
         try:
             chat = await c.get_chat(OUTPUT_CHANNEL)
             me = await c.get_chat_member(OUTPUT_CHANNEL, "me")
@@ -1107,6 +1184,7 @@ _orig_load = db.load
 async def _load_then_start(c):
     await _orig_load(c)
     start_uploader(c)
+    asyncio.create_task(start_user(c))
 
 
 db.load = _load_then_start
