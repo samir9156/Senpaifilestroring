@@ -887,8 +887,13 @@ async def process(bot, user, msg):
         await tr.start_ctrl(src_text[:80] or fname or "video")   # admin DM control panel — pehle hi tick se live
         tr.speed_switch_active = (user is not bot)
         path = await fetch_file(bot, user, msg, os.path.join(work, "src_" + (fname or "video.mp4")), tr.on_download, tr)
-        if path is None:   # admin ne Cancel dabaya download ke dauran
-            await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
+        if path is None:
+            if tr.cancelled:
+                await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
+            else:
+                # switch ke baad bhi None aaya — iska matlab bot-account se bhi download nahi hua (admin cancel nahi tha)
+                await notify(bot, "❓ Download stop ho gaya, par admin ne Cancel nahi dabaya tha (bot-account se retry bhi "
+                                  "kuch wajah se ruk gaya): %s" % (src_text[:80] or "video"))
             return await tr.rollback()
         p = await asyncio.to_thread(probe, path)
         quality = q_from_size(p["h"], p["w"])      # asli quality file ki resolution se, naam me kuch bhi likha ho
@@ -1023,8 +1028,13 @@ async def process(bot, user, msg):
                               "(poora upload dobara shuru hoga)." % MIN_SPEED_MBS)
             sent = await bot.send_video(db.sid, final, **up_kwargs)
 
-        if sent is None:   # admin ne Cancel dabaya upload ke dauran
-            await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
+        if sent is None:
+            if tr.cancelled:
+                await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
+            else:
+                await notify(bot, "❓ Upload stop ho gaya, par admin ne Cancel nahi dabaya tha (bot-account se retry bhi "
+                                  "kuch wajah se ruk gaya — shayad server se Telegram tak ki speed hi bahut kam hai, "
+                                  "dono account iससे affect honge): %s" % name)
             return await tr.rollback()
 
         old_token = old_link.get("token") if isinstance(old_link, dict) else None
