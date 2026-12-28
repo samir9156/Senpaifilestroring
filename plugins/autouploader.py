@@ -52,6 +52,9 @@ SOURCE_CHANNEL = int(os.environ.get("SOURCE_CHANNEL", "0") or 0)
 SOURCE_INVITE = os.environ.get("SOURCE_INVITE", "").strip()                  # channel ka join link — set ho to ID khud nikal/join leta hai
 DL_PARALLEL = int(os.environ.get("DL_PARALLEL", "8"))                       # download: ek saath kitne 1MB chunk requests
 UL_WORKERS = int(os.environ.get("UL_WORKERS", "8"))                         # upload: parallel workers (pyrogram default 4)
+AUTO_SPEED_SWITCH = os.environ.get("AUTO_SPEED_SWITCH", "1").strip() not in ("0", "false", "False")
+MIN_SPEED_MBS = float(os.environ.get("MIN_SPEED_MBS", "1.0"))               # isse kam MB/s lagatar aaye to bot pe switch
+SLOW_HITS_BEFORE_SWITCH = int(os.environ.get("SLOW_HITS_BEFORE_SWITCH", "3"))  # kitni baar lagatar slow sample pe switch
 
 # database.json me "uploader" ka data save/load ho, iske liye default register karo (database.py edit nahi)
 database.DEFAULT.setdefault("uploader", {"on": True, "caption": None, "rename": None, "eps": {}, "alias": {}, "seen": []})
@@ -512,6 +515,9 @@ class Tracker:
         self.paused = asyncio.Event()
         self.paused.set()   # set = chal raha hai, clear = paused
         self._prev = {}     # phase -> (bytes_so_far, timestamp) — speed (Mbps) nikalne ke liye
+        self.slow_hits = 0
+        self.switch_requested = False
+        self.speed_switch_active = False   # process() set karta hai: True = is leg me string account use ho raha hai
 
     async def start_ctrl(self, label):
         try:
@@ -536,6 +542,14 @@ class Tracker:
                     mbs = (cur_bytes - pb) / dt / (1024 * 1024)   # bytes -> MB/sec
             self._prev[phase] = (cur_bytes, now)
             self.last = now
+            if AUTO_SPEED_SWITCH and self.speed_switch_active and mbs > 0:
+                if mbs < MIN_SPEED_MBS:
+                    self.slow_hits += 1
+                    if self.slow_hits >= SLOW_HITS_BEFORE_SWITCH:
+                        self.switch_requested = True
+                        raise StopTransmission
+                else:
+                    self.slow_hits = 0
             line = status_line(self.quality, pct, self.start, phase, mbs, cur_bytes, tot_bytes)
             entry = U()["eps"].get(self.key) if self.key else None
             if entry and entry.get("post"):
@@ -547,6 +561,8 @@ class Tracker:
                 except Exception as e:
                     if "MESSAGE_NOT_MODIFIED" not in str(e).upper():
                         print("[UPLOADER] ctrl edit failed:", repr(e))
+        except StopTransmission:
+            raise
         except Exception as e:
             print("[UPLOADER] progress error:", repr(e))
 
@@ -713,10 +729,13 @@ async def fast_download(client, media, dest, progress=None, par=None):
                 pass
 
 
-async def fetch_file(bot, xfer, msg, dest, progress):
+async def fetch_file(bot, xfer, msg, dest, progress, tr):
     """Admin ne jo file bot ko DM me bheji use download karo. xfer = string account ho to: bot pehle usse storage
     channel me server-side copy karta hai (koi upload nahi, turant), string account wahan se download karta hai,
-    phir temp copy delete. Kuch bhi fail ho to bot se hi download (fallback)."""
+    phir temp copy delete. fast_download fail ho (CDN-redirect wali files pe aisa hota hai — bade/kuch files
+    alag datacenter se CDN ke zariye aati hain, jinka parallel-chunk tarika is code me nahi bana hai) to pyrogram
+    ke apne (sahi, par ek-chunk-ek-waqt) tareeke se download, aur isi wajah se speed bahut kam (~0.1-0.5 MB/s)
+    reh sakti hai — AUTO_SPEED_SWITCH ispe bot pe switch kar deta hai."""
     src_client, src_media, target, tmp = bot, (msg.video or msg.document), msg, None
     try:
         if xfer is not bot:
@@ -726,11 +745,24 @@ async def fetch_file(bot, xfer, msg, dest, progress):
                 src_client, src_media, target = xfer, (um.video or um.document), um
             except Exception as e:
                 print("[UPLOADER] string-account download setup fail, bot se kar raha hoon:", repr(e))
+
+        result = None
         try:
-            return await fast_download(src_client, src_media, dest, progress)
+            result = await fast_download(src_client, src_media, dest, progress)
         except Exception as e:
-            print("[UPLOADER] fast download fail -> pyrogram default:", repr(e))
-            return await src_client.download_media(target, file_name=dest, progress=progress)
+            print("[UPLOADER] fast download fail -> pyrogram default (slow):", repr(e))
+            if src_client is not bot:
+                await notify(bot, "🐌 Fast download nahi chala (%s) — dheeme (par sahi) tareeke se download kar raha hoon." % e)
+            result = await src_client.download_media(target, file_name=dest, progress=progress)
+
+        if result is None and tr.switch_requested and not tr.cancelled and xfer is not bot:
+            tr.switch_requested = False
+            tr.slow_hits = 0
+            tr.speed_switch_active = False
+            await notify(bot, "🐢 Download speed %.1f MB/s se kam lagatar aayi — bot account se switch kar raha hoon "
+                              "(poora download dobara shuru hoga)." % MIN_SPEED_MBS)
+            result = await bot.download_media(msg, file_name=dest, progress=progress)
+        return result
     finally:
         if tmp is not None:
             try:
@@ -853,7 +885,8 @@ async def process(bot, user, msg):
     os.makedirs(work, exist_ok=True)
     try:
         await tr.start_ctrl(src_text[:80] or fname or "video")   # admin DM control panel — pehle hi tick se live
-        path = await fetch_file(bot, user, msg, os.path.join(work, "src_" + (fname or "video.mp4")), tr.on_download)
+        tr.speed_switch_active = (user is not bot)
+        path = await fetch_file(bot, user, msg, os.path.join(work, "src_" + (fname or "video.mp4")), tr.on_download, tr)
         if path is None:   # admin ne Cancel dabaya download ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (download stage): %s" % (src_text[:80] or "video"))
             return await tr.rollback()
@@ -971,6 +1004,8 @@ async def process(bot, user, msg):
                          thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip; POST photo alag hai aur hamesha banti hai
                          duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                          progress=tr.on_upload)
+        tr.slow_hits = 0
+        tr.speed_switch_active = (user is not bot)
         try:
             sent = await user.send_video(db.sid, final, **up_kwargs)
         except Exception as e:
@@ -979,6 +1014,15 @@ async def process(bot, user, msg):
             print("[UPLOADER] string account upload fail, bot se retry:", repr(e))
             await notify(bot, "⚠️ String account se upload fail (%s) — bot se kar raha hoon." % e)
             sent = await bot.send_video(db.sid, final, **up_kwargs)
+
+        if sent is None and tr.switch_requested and not tr.cancelled and user is not bot:
+            tr.switch_requested = False
+            tr.slow_hits = 0
+            tr.speed_switch_active = False
+            await notify(bot, "🐢 Upload speed %.1f MB/s se kam lagatar aayi — bot account se switch kar raha hoon "
+                              "(poora upload dobara shuru hoga)." % MIN_SPEED_MBS)
+            sent = await bot.send_video(db.sid, final, **up_kwargs)
+
         if sent is None:   # admin ne Cancel dabaya upload ke dauran
             await notify(bot, "⛔ Cancel kiya gaya (upload stage): %s" % name)
             return await tr.rollback()
