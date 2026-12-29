@@ -1,6 +1,7 @@
 import asyncio
 import collections
 import inspect
+import io
 import json
 import math
 import os
@@ -10,12 +11,14 @@ import subprocess
 import textwrap
 import time
 import zipfile
+from pathlib import PurePath
 
 import requests
 from pyrogram import Client, filters, raw, StopTransmission
 from pyrogram.handlers import MessageHandler
 from pyrogram.enums import ChatMemberStatus
-from pyrogram.file_id import FileId
+from pyrogram.file_id import FileId, FileType
+from pyrogram.methods.advanced.save_file import SaveFile
 from pyrogram.session import Auth, Session
 from pyrogram.errors import FloodWait
 from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
@@ -636,97 +639,217 @@ USER = None      # string-account client
 XFER_OK = False  # True = ye account storage channel me admin hai, fast-transfer kar sakta hai
 
 
-def patch_upload_workers():
-    """Pyrogram 2.0.106 ka save_file 4 parallel workers se upload karta hai (hard-coded). Usi function ki asli
-    source me sirf ye number badal ke (UL_WORKERS) Client.save_file replace karte hain; kuch na mile to skip."""
+# FastTelethon (parallel_file_transfer.py, mautrix-telegram, (C) Tulir Asokan, MIT) ka
+# upload/download speed logic, Pyrogram 2.0.106 ke liye: kai connections (max 20), 128/256/512 KB parts
+MAX_CONNECTIONS = 20
+FULL_SIZE = 100 * 1024 * 1024
+MIN_SIZE = 10 * 1024 * 1024      # isse chhoti files pyrogram ke default tareeke se
+
+DOC_TYPES = {FileType.VIDEO, FileType.DOCUMENT, FileType.AUDIO,
+             FileType.ANIMATION, FileType.VOICE, FileType.VIDEO_NOTE}
+
+_orig_get_file = Client.get_file
+_orig_save_file = SaveFile.save_file
+
+
+def _connection_count(size):
+    if size > FULL_SIZE:
+        return MAX_CONNECTIONS
+    return max(1, math.ceil(size / FULL_SIZE * MAX_CONNECTIONS))
+
+
+def _part_size(size):
+    if size <= 100 * 1024 * 1024:
+        return 128 * 1024
+    if size <= 750 * 1024 * 1024:
+        return 256 * 1024
+    return 512 * 1024
+
+
+async def _report(client, progress, cur, tot, args):
+    if not progress:
+        return
+    if inspect.iscoroutinefunction(progress):
+        await progress(cur, tot, *args)
+    else:
+        await client.loop.run_in_executor(client.executor, progress, cur, tot, *args)
+
+
+async def _stop_all(sessions):
+    await asyncio.gather(*[s.stop() for s in sessions], return_exceptions=True)
+
+
+async def _open_sessions(client, dc_id, count):
+    test_mode = await client.storage.test_mode()
+    home_dc = await client.storage.dc_id()
+    foreign = dc_id != home_dc
+    key = (await Auth(client, dc_id, test_mode).create() if foreign
+           else await client.storage.auth_key())
+    sessions = [Session(client, dc_id, key, test_mode, is_media=True) for _ in range(count)]
     try:
-        from pyrogram.methods.advanced import save_file as sf
-        src = textwrap.dedent(inspect.getsource(sf.SaveFile.save_file))
-        old = "workers_count = 4 if is_big else 1"
-        if old not in src:
-            print("[UPLOADER] upload patch skip: pyrogram source badla hua hai")
-            return
-        ns = dict(vars(sf))
-        exec(compile(src.replace(old, "workers_count = %d if is_big else 1" % UL_WORKERS), "<fast_save_file>", "exec"), ns)
-        Client.save_file = ns["save_file"]
-        print("[UPLOADER] upload workers: 4 ->", UL_WORKERS)
-    except Exception as e:
-        print("[UPLOADER] upload patch skip:", repr(e))
+        # pehla connection pehle: dusre DC par authorization isi se import hoti hai
+        await sessions[0].start()
+        if foreign:
+            auth = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=dc_id))
+            await sessions[0].invoke(raw.functions.auth.ImportAuthorization(id=auth.id, bytes=auth.bytes))
+        res = await asyncio.gather(*[s.start() for s in sessions[1:]], return_exceptions=True)
+        for r in res:
+            if isinstance(r, BaseException):
+                raise r
+    except BaseException:
+        await _stop_all(sessions)
+        raise
+    return sessions
 
 
-patch_upload_workers()
+# ───────────────── download ─────────────────
+async def _parallel_chunks(client, fid, size):
+    location = raw.types.InputDocumentFileLocation(
+        id=fid.media_id, access_hash=fid.access_hash,
+        file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
+    part_size = _part_size(size)
+    part_count = math.ceil(size / part_size)
+    count = min(_connection_count(size), part_count)
+    sessions = await _open_sessions(client, fid.dc_id, count)
 
+    async def fetch(session, part):
+        r = await session.invoke(
+            raw.functions.upload.GetFile(location=location, offset=part * part_size, limit=part_size),
+            sleep_threshold=30, timeout=60)
+        if not isinstance(r, raw.types.upload.File):
+            raise RuntimeError("CDN redirect")
+        return r.bytes
 
-async def _windowed_write(fp, fetch, total, size, par, progress):
-    """Chunks ko order me likhta hai, par ek saath `par` requests udaan me rakhta hai (bounded memory:
-    pause/cancel par naye requests nahi nikalte). Return bytes written."""
-    window = collections.deque()
-    nxt = got = 0
+    tasks = []
     try:
-        for _ in range(total):
-            while nxt < total and len(window) < par:
-                window.append(asyncio.create_task(fetch(nxt)))
-                nxt += 1
-            data = await window.popleft()
-            fp.write(data)
-            got += len(data)
-            if progress:
-                await progress(min(got, size), size)
-        return got
+        for first in range(0, part_count, count):
+            tasks = [asyncio.create_task(fetch(s, first + i))
+                     for i, s in enumerate(sessions) if first + i < part_count]
+            for task in tasks:
+                yield await task
     finally:
-        for t in window:
+        for t in tasks:
             t.cancel()
-        await asyncio.gather(*window, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
+        await _stop_all(sessions)
+
+
+async def get_file(self, file_id, file_size=0, limit=0, offset=0, progress=None, progress_args=()):
+    if limit or offset or file_size <= MIN_SIZE or file_id.file_type not in DOC_TYPES:
+        async for chunk in _orig_get_file(self, file_id, file_size, limit, offset, progress, progress_args):
+            yield chunk
+        return
+    async with self.get_file_semaphore:
+        got = 0
+        gen = _parallel_chunks(self, file_id, file_size)
+        try:
+            async for chunk in gen:
+                got += len(chunk)
+                yield chunk
+                await _report(self, progress, min(got, file_size), file_size, progress_args)
+        finally:
+            await gen.aclose()
+        if got != file_size:
+            raise RuntimeError("size mismatch %d/%d" % (got, file_size))
 
 
 async def fast_download(client, media, dest, progress=None, par=None):
-    """Pyrogram ka get_file ek-ek 1MB chunk serial mangta hai (speed = 1MB / ping). Yahan wahi GetFile requests
-    parallel bheji jati hain. Cancel par None, fail par Exception (caller default download par fallback karta hai)."""
-    par = par or DL_PARALLEL
+    """plugins/autouploader.fast_download ki jagah (same input/output)."""
     fid = FileId.decode(media.file_id)
     size = int(getattr(media, "file_size", 0) or 0)
     if size <= 0:
         raise RuntimeError("file size unknown")
-    location = raw.types.InputDocumentFileLocation(id=fid.media_id, access_hash=fid.access_hash,
-                                                   file_reference=fid.file_reference, thumb_size=fid.thumbnail_size)
-    test_mode = await client.storage.test_mode()
-    home_dc = await client.storage.dc_id()
-    session = Session(client, fid.dc_id,
-                      await Auth(client, fid.dc_id, test_mode).create() if fid.dc_id != home_dc
-                      else await client.storage.auth_key(),
-                      test_mode, is_media=True)
-    chunk = 1024 * 1024
-
-    async def fetch(i):
-        r = await session.invoke(raw.functions.upload.GetFile(location=location, offset=i * chunk, limit=chunk),
-                                 sleep_threshold=30)
-        if not isinstance(r, raw.types.upload.File):
-            raise RuntimeError("CDN redirect — fast path nahi")
-        return r.bytes
-
-    started = False
+    os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
+    gen = _parallel_chunks(client, fid, size)
+    got = 0
     try:
-        await session.start()
-        started = True
-        if fid.dc_id != home_dc:
-            exported = await client.invoke(raw.functions.auth.ExportAuthorization(dc_id=fid.dc_id))
-            await session.invoke(raw.functions.auth.ImportAuthorization(id=exported.id, bytes=exported.bytes))
-        os.makedirs(os.path.dirname(os.path.abspath(dest)), exist_ok=True)
         with open(dest, "wb") as fp:
-            got = await _windowed_write(fp, fetch, math.ceil(size / chunk), size, par, progress)
-        if got != size:
-            raise RuntimeError("size mismatch %d/%d" % (got, size))
-        return dest
+            async for chunk in gen:
+                fp.write(chunk)
+                got += len(chunk)
+                await _report(client, progress, min(got, size), size, ())
     except StopTransmission:
         if os.path.exists(dest):
             os.remove(dest)
         return None
     finally:
-        if started:
+        await gen.aclose()
+    if got != size:
+        raise RuntimeError("size mismatch %d/%d" % (got, size))
+    return dest
+
+
+# ───────────────── upload ─────────────────
+def _size_of(fp):
+    pos = fp.tell()
+    fp.seek(0, os.SEEK_END)
+    size = fp.tell()
+    fp.seek(pos)
+    return size
+
+
+async def save_file(self, path, file_id=None, file_part=0, progress=None, progress_args=()):
+    if path is None:
+        return None
+    if not isinstance(path, (str, PurePath, io.IOBase)):
+        raise ValueError("Invalid file")
+    own = isinstance(path, (str, PurePath))
+    fp = open(path, "rb") if own else path
+    try:
+        size = _size_of(fp)
+        limit_mib = 4000 if self.me and self.me.is_premium else 2000
+        if size <= MIN_SIZE or size > limit_mib * 1024 * 1024:
+            return await _orig_save_file(self, path, file_id, file_part, progress, progress_args)
+
+        part_size = _part_size(size)
+        part_count = math.ceil(size / part_size)
+        missing = file_id is not None          # pyrogram ka "ek part dobara bhejo" case
+        file_id = file_id or self.rnd_id()
+
+        async with self.save_file_semaphore:
+            count = 1 if missing else min(_connection_count(size), part_count)
+            sessions = await _open_sessions(self, await self.storage.dc_id(), count)
+            previous = [None] * count
+
+            async def send(session, part, data):
+                ok = await session.invoke(
+                    raw.functions.upload.SaveBigFilePart(
+                        file_id=file_id, file_part=part, file_total_parts=part_count, bytes=data),
+                    sleep_threshold=30, timeout=60)
+                if not ok:
+                    raise RuntimeError("part %d upload fail" % part)
+
             try:
-                await session.stop()
-            except Exception:
-                pass
+                fp.seek(file_part * part_size)
+                parts = [file_part] if missing else range(part_count)
+                for n, part in enumerate(parts):
+                    i = n % count
+                    if previous[i]:
+                        await previous[i]
+                    data = fp.read(part_size)
+                    previous[i] = asyncio.create_task(send(sessions[i], part, data))
+                    if not missing:
+                        await _report(self, progress, min((part + 1) * part_size, size), size, progress_args)
+                await asyncio.gather(*[t for t in previous if t])
+            finally:
+                for t in previous:
+                    if t:
+                        t.cancel()
+                await asyncio.gather(*[t for t in previous if t], return_exceptions=True)
+                await _stop_all(sessions)
+
+        if missing:
+            return None
+        return raw.types.InputFileBig(
+            id=file_id, parts=part_count,
+            name=os.path.basename(str(getattr(fp, "name", "file"))))
+    finally:
+        if own:
+            fp.close()
+
+
+Client.get_file = get_file
+Client.save_file = save_file
 
 
 async def fetch_file(bot, xfer, msg, dest, progress, tr):
