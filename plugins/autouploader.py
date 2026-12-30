@@ -21,6 +21,7 @@ from pyrogram.enums import ChatMemberStatus
 from pyrogram.file_id import FileId
 from pyrogram.session import Auth, Session
 from pyrogram.errors import FloodWait
+from pyrogram.errors import FloodWait, InternalServerError
 from pyrogram.types import InputMediaPhoto, InlineKeyboardMarkup, InlineKeyboardButton
 
 import database
@@ -736,6 +737,24 @@ async def fast_download(client, media, dest, progress=None, par=None):
                 pass
 
 
+async def leech_retry(fn, *args, **kwargs):
+    """KPSML-X leech jaisa retry: FloodWait par Telegram ka bataya time ruk kar, network/server
+    error par 4-8 sec ruk kar, max 3 koshish. Baaki error turant upar jata hai."""
+    for attempt in range(1, 4):
+        try:
+            return await fn(*args, **kwargs)
+        except FloodWait as e:
+            if attempt == 3:
+                raise
+            print("[LEECH] FloodWait %ss, ruk raha hoon" % e.value)
+            await asyncio.sleep(e.value + 1)
+        except (OSError, asyncio.TimeoutError, InternalServerError) as e:
+            if attempt == 3:
+                raise
+            print("[LEECH] retry %d/3: %r" % (attempt, e))
+            await asyncio.sleep(4 * attempt)
+
+
 async def fetch_file(bot, xfer, msg, dest, progress, tr):
     """Admin ne jo file bot ko DM me bheji use download karo. Telethon configured ho to pehle wahi try hota
     hai (parallel + CDN-safe, library ka apna); fail/cancel ho to neeche wala purana (pyrogram) tareeka chalta hai. xfer = string account ho to: bot pehle usse storage
@@ -772,7 +791,7 @@ async def fetch_file(bot, xfer, msg, dest, progress, tr):
 
         result = None
         try:
-            result = await fast_download(src_client, src_media, dest, progress)
+            result = await leech_retry(fast_download, src_client, src_media, dest, progress)
         except Exception as e:
             print("[UPLOADER] fast download fail -> pyrogram default (slow):", repr(e))
             if src_client is not bot:
@@ -1105,13 +1124,13 @@ async def process(bot, user, msg):
         if sent is None and not tr.cancelled:
             tr.speed_switch_active = (user is not bot)
             try:
-                sent = await user.send_video(db.sid, final, **up_kwargs)
+                sent = await leech_retry(user.send_video, db.sid, final, **up_kwargs)
             except Exception as e:
                 if user is bot:
                     raise
                 print("[UPLOADER] string account upload fail, bot se retry:", repr(e))
                 await notify(bot, "⚠️ String account se upload fail (%s) — bot se kar raha hoon." % e)
-                sent = await bot.send_video(db.sid, final, **up_kwargs)
+                sent = await leech_retry(bot.send_video, db.sid, final, **up_kwargs)
 
         if sent is None and tr.switch_requested and not tr.cancelled and user is not bot:
             tr.switch_requested = False
@@ -1119,7 +1138,7 @@ async def process(bot, user, msg):
             tr.speed_switch_active = False
             await notify(bot, "🐢 Upload speed %.1f MB/s se kam lagatar aayi — bot account se switch kar raha hoon "
                               "(poora upload dobara shuru hoga)." % MIN_SPEED_MBS)
-            sent = await bot.send_video(db.sid, final, **up_kwargs)
+            sent = await leech_retry(bot.send_video, db.sid, final, **up_kwargs)
 
         if sent is None:
             if tr.cancelled:
