@@ -12,6 +12,9 @@ import time
 import zipfile
 
 import requests
+from telethon import TelegramClient as TgClient
+from telethon.sessions import StringSession
+from telethon.tl.types import DocumentAttributeFilename, DocumentAttributeVideo
 from pyrogram import Client, filters, raw, StopTransmission
 from pyrogram.handlers import MessageHandler
 from pyrogram.enums import ChatMemberStatus
@@ -45,6 +48,9 @@ MAX_PAR = int(os.environ.get("MAX_CONCURRENT_TRANSMISSIONS", "6"))          # (p
 
 # speed: string-account se transfer + parallel chunks
 SESSION_STRING = os.environ.get("SESSION_STRING", "").strip()               # Pyrogram v2 string session (optional)
+TELETHON_SESSION = os.environ.get("TELETHON_SESSION", "").strip()            # Telethon StringSession (ALAG format, Pyrogram SESSION_STRING se compatible nahi)
+                                                                              # agar set hai to ye hi transfer ke liye use hota hai (parallel + CDN-redirect dono
+                                                                              # Telethon ki apni library me already sahi se bane hain) — TRANSFER_MODE/SESSION_STRING se zyada priority
 TRANSFER_MODE = os.environ.get("TRANSFER_MODE", "user").strip().lower()      # user = string account se download/upload, bot = sirf bot se
 
 # source channel watch (optional, SESSION_STRING wale account se — event-driven, turant pakadta hai, "polling" nahi lagti)
@@ -632,8 +638,9 @@ async def notify(bot, text):
 
 
 # ───────────────── fast transfer ─────────────────
-USER = None      # string-account client
+USER = None      # string-account client (pyrogram)
 XFER_OK = False  # True = ye account storage channel me admin hai, fast-transfer kar sakta hai
+TG_CLIENT = None # Telethon client (optional) — set ho to transfer isi se, sabse pehle try hota hai
 
 
 def patch_upload_workers():
@@ -730,12 +737,29 @@ async def fast_download(client, media, dest, progress=None, par=None):
 
 
 async def fetch_file(bot, xfer, msg, dest, progress, tr):
-    """Admin ne jo file bot ko DM me bheji use download karo. xfer = string account ho to: bot pehle usse storage
+    """Admin ne jo file bot ko DM me bheji use download karo. Telethon configured ho to pehle wahi try hota
+    hai (parallel + CDN-safe, library ka apna); fail/cancel ho to neeche wala purana (pyrogram) tareeka chalta hai. xfer = string account ho to: bot pehle usse storage
     channel me server-side copy karta hai (koi upload nahi, turant), string account wahan se download karta hai,
     phir temp copy delete. fast_download fail ho (CDN-redirect wali files pe aisa hota hai — bade/kuch files
     alag datacenter se CDN ke zariye aati hain, jinka parallel-chunk tarika is code me nahi bana hai) to pyrogram
     ke apne (sahi, par ek-chunk-ek-waqt) tareeke se download, aur isi wajah se speed bahut kam (~0.1-0.5 MB/s)
     reh sakti hai — AUTO_SPEED_SWITCH ispe bot pe switch kar deta hai."""
+    if TG_CLIENT is not None:
+        tr.speed_switch_active = True
+        try:
+            result = await telethon_download(bot, msg, dest, progress)
+            if result is not None or tr.cancelled:
+                return result   # mil gaya, ya admin ne sach me Cancel dabaya — dono me aage kuch mat karo
+            if tr.switch_requested:
+                await notify(bot, "🐢 Download speed %.1f MB/s se kam lagatar aayi — doosre tareeke se switch kar raha hoon "
+                                  "(poora download dobara shuru hoga)." % MIN_SPEED_MBS)
+            # switch_requested True ho ya None kisi aur wajah se mila ho — dono me neeche purane tareeke se try karo
+        except Exception as e:
+            print("[UPLOADER] telethon download fail -> purana tareeka:", repr(e))
+            await notify(bot, "⚠️ Telethon download fail (%s) — doosre tareeke se try kar raha hoon." % e)
+        tr.switch_requested = False
+        tr.slow_hits = 0
+
     src_client, src_media, target, tmp = bot, (msg.video or msg.document), msg, None
     try:
         if xfer is not bot:
@@ -769,6 +793,60 @@ async def fetch_file(bot, xfer, msg, dest, progress, tr):
                 await bot.delete_messages(db.sid, tmp.id)
             except Exception as e:
                 print("[UPLOADER] temp copy delete fail:", repr(e))
+
+
+async def start_telethon(bot):
+    """Telethon ka apna download/upload engine pyrogram se alag hai — bade/CDN-redirected files bhi
+    (jinpe hamara custom fast_download fail ho jata hai) parallel-chunks me sahi se handle karta hai.
+    SESSION_STRING (pyrogram) se bilkul alag format hai, isliye TELETHON_SESSION naya variable chahiye."""
+    global TG_CLIENT
+    if not TELETHON_SESSION:
+        print("[UPLOADER] TELETHON_SESSION nahi hai — Telethon fast-path off.")
+        return
+    try:
+        tg = TgClient(StringSession(TELETHON_SESSION), API_ID, API_HASH)
+        await tg.connect()
+        if not await tg.is_user_authorized():
+            print("[UPLOADER] Telethon session authorized nahi hai.")
+            return await notify(bot, "⚠️ TELETHON_SESSION authorized/valid nahi hai — Telethon fast-path off, purana tareeka chalega.")
+        async for _ in tg.iter_dialogs():   # peers warm-up, pyrogram wale get_dialogs() jaisa hi
+            pass
+    except Exception as e:
+        print("[UPLOADER] Telethon start fail:", repr(e))
+        return await notify(bot, "⚠️ Telethon start nahi hua (%s) — purana tareeka chalega." % e)
+    TG_CLIENT = tg
+    await notify(bot, "🚀 Telethon fast-path ready — ab download/upload isi se (parallel + CDN-safe).")
+
+
+async def telethon_download(bot, msg, dest, progress):
+    """Bot pehle storage channel me server-side copy karta hai (turant, koi upload nahi), Telethon wahan se
+    download karta hai, phir temp copy delete. StopTransmission (cancel/speed-switch) None se return hota hai,
+    jaisa pyrogram ka convention hai — baaki code ko dono libraries ek jaisi dikhti hain."""
+    tmp = await bot.copy_message(db.sid, msg.chat.id, msg.id)
+    try:
+        entity = await TG_CLIENT.get_entity(db.sid)
+        tmsg = await TG_CLIENT.get_messages(entity, ids=tmp.id)
+        if tmsg is None or not tmsg.media:
+            raise RuntimeError("telethon ko storage channel me copy nahi mili")
+        try:
+            return await TG_CLIENT.download_media(tmsg, file=dest, progress_callback=progress)
+        except StopTransmission:
+            return None
+    finally:
+        try:
+            await bot.delete_messages(db.sid, tmp.id)
+        except Exception as e:
+            print("[UPLOADER] telethon temp copy delete fail:", repr(e))
+
+
+async def telethon_upload(chat_id, file_path, name, caption, thumb, duration, w, h, progress):
+    attrs = [DocumentAttributeVideo(duration=duration, w=w, h=h, supports_streaming=True),
+             DocumentAttributeFilename(file_name=name)]
+    try:
+        return await TG_CLIENT.send_file(chat_id, file_path, caption=caption, thumb=thumb, attributes=attrs,
+                                         supports_streaming=True, progress_callback=progress)
+    except StopTransmission:
+        return None
 
 
 async def resolve_source_from_invite(user, bot):
@@ -1005,20 +1083,35 @@ async def process(bot, user, msg):
         # ── storage me upload (isi se genlink banta hai) ──
         await notify(bot, "⬆️ Upload: %s" % name)
         cap_file = render(cfg.get("caption") or DEFAULT_CAPTION, vals_for(entry, key, quality, quality))
-        up_kwargs = dict(caption=cap_file, file_name=name,
-                         thumb=thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None,   # admin-thumb nahi to FILE ka thumb skip; POST photo alag hai aur hamesha banti hai
+        up_thumb = thumb_jpg if (use_thumb and os.path.exists(thumb_jpg)) else None   # admin-thumb nahi to FILE ka thumb skip; POST photo alag hai aur hamesha banti hai
+        up_kwargs = dict(caption=cap_file, file_name=name, thumb=up_thumb,
                          duration=int(p["dur"]), width=p["w"], height=p["h"], supports_streaming=True,
                          progress=tr.on_upload)
         tr.slow_hits = 0
-        tr.speed_switch_active = (user is not bot)
-        try:
-            sent = await user.send_video(db.sid, final, **up_kwargs)
-        except Exception as e:
-            if user is bot:
-                raise
-            print("[UPLOADER] string account upload fail, bot se retry:", repr(e))
-            await notify(bot, "⚠️ String account se upload fail (%s) — bot se kar raha hoon." % e)
-            sent = await bot.send_video(db.sid, final, **up_kwargs)
+        sent = None
+        if TG_CLIENT is not None:
+            tr.speed_switch_active = True
+            if tr.switch_requested:   # pichhle leg (download) ka switch yahan carry na ho
+                await notify(bot, "🐢 Upload speed %.1f MB/s se kam lagatar aayi — doosre tareeke se switch kar raha hoon "
+                                  "(poora upload dobara shuru hoga)." % MIN_SPEED_MBS)
+            try:
+                sent = await telethon_upload(db.sid, final, name, cap_file, up_thumb, int(p["dur"]), p["w"], p["h"], tr.on_upload)
+            except Exception as e:
+                print("[UPLOADER] telethon upload fail -> purana tareeka:", repr(e))
+                await notify(bot, "⚠️ Telethon upload fail (%s) — doosre tareeke se try kar raha hoon." % e)
+            tr.switch_requested = False   # is leg ka faisla ho chuka (telethon se mila ya nahi), carry-over band
+            tr.slow_hits = 0
+
+        if sent is None and not tr.cancelled:
+            tr.speed_switch_active = (user is not bot)
+            try:
+                sent = await user.send_video(db.sid, final, **up_kwargs)
+            except Exception as e:
+                if user is bot:
+                    raise
+                print("[UPLOADER] string account upload fail, bot se retry:", repr(e))
+                await notify(bot, "⚠️ String account se upload fail (%s) — bot se kar raha hoon." % e)
+                sent = await bot.send_video(db.sid, final, **up_kwargs)
 
         if sent is None and tr.switch_requested and not tr.cancelled and user is not bot:
             tr.switch_requested = False
@@ -1200,7 +1293,8 @@ async def uploader_toggle(c, m):
         cfg["on"] = arg == "on"
         db.dirty = True
     if arg == "check":
-        lines = ["🔎 <b>Uploader check</b>", "Transfer: %s" % ("string account 🚀" if XFER_OK else "bot"),
+        lines = ["🔎 <b>Uploader check</b>",
+                "Transfer: %s" % ("Telethon 🚀" if TG_CLIENT else ("string account 🚀" if XFER_OK else "bot")),
                 "Source watch: %s" % ("ON 👀 (%s)" % SOURCE_CHANNEL if SOURCE_CHANNEL else "OFF (SOURCE_CHANNEL/SOURCE_INVITE set nahi)")]
         try:
             chat = await c.get_chat(OUTPUT_CHANNEL)
@@ -1368,6 +1462,7 @@ async def _load_then_start(c):
     await _orig_load(c)
     start_uploader(c)
     asyncio.create_task(start_user(c))
+    asyncio.create_task(start_telethon(c))
 
 
 db.load = _load_then_start
